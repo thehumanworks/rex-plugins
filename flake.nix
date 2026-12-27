@@ -1,0 +1,59 @@
+{
+  description = "Plugins for Rex, the terminal multiplexer";
+
+  inputs.nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0";
+
+  outputs =
+    { self, ... }@inputs:
+    let
+      inherit (inputs.nixpkgs) lib;
+
+      supportedSystems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+
+      forEachSupportedSystem =
+        f:
+        lib.genAttrs supportedSystems (
+          system:
+          f {
+            inherit system;
+            pkgs = import inputs.nixpkgs {
+              inherit system;
+              config.allowUnfree = true;
+            };
+          }
+        );
+    in
+    {
+      # nix run github:thehumanworks/rex-plugins -- PLUGIN...
+      packages = forEachSupportedSystem (
+        { pkgs, ... }:
+        {
+          default = pkgs.writeShellScriptBin "rex-plugins" ''
+            exec ${pkgs.runtimeShell} ${self}/install.sh "$@"
+          '';
+        }
+      );
+
+      devShells = forEachSupportedSystem (
+        { pkgs, system }:
+        {
+          default = pkgs.mkShellNoCC {
+            packages = [
+              self.formatter.${system}
+              pkgs.git
+              pkgs.gh
+              pkgs.micro
+              pkgs.lua
+              pkgs.bash
+            ];
+          };
+        }
+      );
+
+      formatter = forEachSupportedSystem ({ pkgs, ... }: pkgs.nixfmt);
+    };
+}
