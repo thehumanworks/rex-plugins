@@ -67,6 +67,20 @@ agent=$(test_rex new --json -c "$dir" --shell=none dashboard -- sh -c \
   'printf "\033]7501;state=idle:app=codex:msg=VGVzdA==\007"; cat' |
   sed -n 's/.*"\(block:[^"]*\)".*/\1/p')
 test -n "$agent"
+
+# The palette leaves out actions with a required argument. Only the two that
+# open a pane belong there, and agents still run the others without it.
+test_rex actions --json > "$dir/actions"
+python3 - "$dir/actions" <<'PY'
+import json, sys
+found = json.load(open(sys.argv[1]))
+found = found if isinstance(found, list) else found["actions"]
+shown = {a["name"] for a in found
+         if a["name"].startswith("agents_") and not (a.get("args") or {}).get("required")}
+assert shown == {"agents_open_inbox", "agents_open_list"}, shown
+PY
+action "$agent" agents_list | grep -Fq codex
+action "$agent" agents_inbox | grep -Fq 'No messages'
 list=$(action "$agent" agents_open_list | tr -d '"')
 test_rex block call -s dashboard -b "$list" resize '{"columns":120,"rows":30}' >/dev/null
 wait_for_text "$list" codex

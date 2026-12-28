@@ -248,10 +248,14 @@ local function watch(target)
   end
 end
 
+-- Only the agents_open_ actions belong in the command palette. rex.action has no
+-- setting for that, but the palette leaves out an action with a required
+-- argument. Actions that need none declare `cli` as required. `rex do` runs
+-- them without it.
 rex.action{
   name = "agents_list", title = "Agents: List", category = "Agents",
   description = "List the coding agents in this Rex server's panes and what each is doing.",
-  args = { full = "boolean?" },
+  args = { cli = "boolean", full = "boolean?" },
   run = function(ctx, args)
     local messages, out = load(), {}
     for i, a in ipairs(agents()) do
@@ -526,7 +530,7 @@ rex.action{
 
 rex.action{
   name = "agents_snapshot", title = "Agents: Refresh Dashboard", category = "Agents",
-  args = { thread = "string?", force = "boolean?" },
+  args = { thread = "string?", force = "boolean" },
   run = function(ctx, args)
     from_user(ctx)
     local visible = notifications.is_visible(ctx.block_id, ctx.session_id)
@@ -598,6 +602,7 @@ rex.plugin{ name = PLUGIN, module = "agents_blocks" }
 rex.action{
   name = "agents_inbox", title = "Agents: Read Messages", category = "Agents",
   description = "Return the messages waiting for this pane's agent and mark them read.",
+  args = { cli = "boolean" }, -- keeps it out of the palette, see agents_list
   run = function(ctx)
     local out = {}
     local _, status = agent_in(ctx.session_id, ctx.block_id)

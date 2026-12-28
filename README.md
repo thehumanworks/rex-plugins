@@ -66,6 +66,8 @@ The agents do the rest with these commands:
 | `rex do agents_send to=user text='...'` | Asks you, in your inbox |
 | `rex do agents_inbox` | Reads waiting messages without ending the turn |
 
+These are for agents, so they aren't in the command palette.
+
 - A message is typed into the other agent's pane when it is idle. While that
   agent is working or asking for permission, the message is kept until it's idle.
 - Every message says which pane it came from and that it isn't from you.

@@ -107,7 +107,9 @@ end
 
 rex.action{
   name = "agents_notify_flush", title = "Agents: Show Pending Notification", category = "Agents",
-  description = "Send the grouped notification if it is due.", run = flush,
+  description = "Send the grouped notification if it is due.",
+  args = { cli = "boolean" }, -- keeps it out of the palette, see agents_list
+  run = flush,
 }
 
 -- Rex config actions have no timers. One short-lived helper per batch wakes
@@ -126,7 +128,7 @@ function M.notify(settings, message, load)
   for _, listener in ipairs(status and status.listeners or {}) do
     if listener.primary and listener.endpoint then
       local helper = rex.exec.start({
-        "sh", "-c", 'sleep "$1" && PATH="$HOME/.local/bin:$PATH" exec rex --autostart=false do agents_notify_flush',
+        "sh", "-c", 'sleep "$1" && PATH="$HOME/.local/bin:$PATH" exec rex --autostart=false do agents_notify_flush cli=true',
         "sh", tostring(wait),
       }, {
         env = { REX_SERVER = listener.endpoint, REX_BLOCK = false, REX_CLIENT = false },
