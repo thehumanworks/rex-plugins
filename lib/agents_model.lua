@@ -18,6 +18,9 @@ function M.name(a)
 end
 
 function M.who(m, side)
+  if side == "to" and m.channel then
+    return "#" .. m.channel .. (m.to_agent and ", " .. M.name(m.to_agent) .. " only" or "")
+  end
   return m[side] == "user" and "You" or M.name(m[side .. "_agent"])
 end
 
@@ -86,12 +89,24 @@ local function add_machine(data, machine, visible, now, counts)
     agents[a.block_id] = r
     data.list[#data.list + 1] = r
   end
-  for i, m in ipairs(machine.messages or {}) do
-    local t = threads[m.thread]
+  local function thread(id, channel)
+    local t = threads[id]
     if not t then
-      t = { key = key(machine, "t", m.thread), thread = m.thread, machine = machine, messages = {} }
-      threads[m.thread] = t
+      t = { key = key(machine, "t", id), thread = id, machine = machine, messages = {} }
+      if channel then t.channel, t.members = channel, {} end
+      threads[id] = t
     end
+    return t
+  end
+  -- A channel with members and no posts still has a row, so the user can start.
+  for _, a in ipairs(machine.agents or {}) do
+    for _, channel in ipairs(a.channels or {}) do
+      local t = thread("#" .. channel, channel)
+      t.members[#t.members + 1] = M.name(a)
+    end
+  end
+  for i, m in ipairs(machine.messages or {}) do
+    local t = thread(m.thread, m.channel)
     t.messages[#t.messages + 1] = m
     t.last, t.order = m, i
     if m.to == "user" then
@@ -100,7 +115,7 @@ local function add_machine(data, machine, visible, now, counts)
     elseif m.from == "user" then t.mine = true end
   end
   for _, t in pairs(threads) do
-    local m = t.answer or t.last
+    local m = t.answer or t.last or {}
     local side = m.from == "user" and "to" or "from"
     local owner = agents[m[side]]
     local brief = m[side .. "_agent"]
@@ -108,9 +123,14 @@ local function add_machine(data, machine, visible, now, counts)
       t.agent, t.agent_key = owner.agent, owner.key
       if t.waiting and (not owner.pending or t.order > owner.pending.order) then owner.pending = t end
     end
-    t.need, t.time = t.waiting, t.last.sent
-    t.title = M.who(t.last, "from") .. " → " .. M.who(t.last, "to")
-    t.preview = t.last.text
+    t.need, t.time = t.waiting, t.last and t.last.sent or 0
+    if t.channel then
+      t.title = "#" .. t.channel
+      t.preview = t.last and M.who(t.last, "from") .. ": " .. t.last.text or "No posts yet"
+    else
+      t.title = M.who(t.last, "from") .. " → " .. M.who(t.last, "to")
+      t.preview = t.last.text
+    end
     t.priority = t.waiting and 1 or 5
     data.inbox[#data.inbox + 1] = t
   end
@@ -178,7 +198,7 @@ local function matches(row, query)
   if query == "" then return true end
   local a = row.agent or {}
   local fields = { join(row.title, row.preview, row.machine.host, a.label, a.session, a.id, a.block_id,
-    table.concat(a.background or {}, " "),
+    table.concat(a.background or {}, " "), not row.thread and a.channels and "#" .. table.concat(a.channels, " #"),
     a.repo, a.worktree, a.branch, a.cwd, a.task, a.summary, a.last, a.doing, a.state, a.question) }
   for _, m in ipairs(row.messages or {}) do
     local from, to = m.from_agent or {}, m.to_agent or {}
@@ -195,7 +215,7 @@ function M.filter(rows, view, query)
   local result = {}
   for _, row in ipairs(rows) do
     if (view == 1 or view == 2 and row.need or view == 3 and row.mine
-        or view == 4 and row.thread and not row.mine) and matches(row, query) then
+        or view == 4 and row.thread and (row.channel or not row.mine)) and matches(row, query) then
       result[#result + 1] = row
     end
   end

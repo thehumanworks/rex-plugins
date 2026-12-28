@@ -243,6 +243,17 @@ seen:press("right")
 seen:tick()
 assert(not seen.cache.current.unseen)
 
+-- The user can post to a channel from the Inbox, before any agent has.
+agent.channels = { "refunds" }
+local channel = instance("inbox", 40)
+channel:tap("pick")
+assert(channel:paste("Start with the API") == "Start with the API")
+channel:press("enter")
+assert(actions[10].op == "send" and actions[10].payload.channel == "refunds")
+assert(actions[10].payload.text == "Start with the API" and not actions[10].payload.to and not actions[10].payload.reply_to)
+assert(channel:render() == "")
+agent.channels = nil
+
 -- First Rex invocation can precede the session attaching to the block.
 offline = true
 local connecting = instance("list", 40)

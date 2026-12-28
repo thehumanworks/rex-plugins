@@ -40,7 +40,7 @@ local function destination(r)
   if r.pending then return r.pending.key, r.pending.answer.id end
   if r.thread then
     if r.answer then return r.key, r.answer.id end
-    return
+    return r.channel and r.key or nil
   end
   return r.agent_key, r.hint
 end
@@ -186,6 +186,7 @@ local function send(self, r)
   local t = r.pending or r
   local args = { text = field.text }
   if t.answer then args.reply_to = t.answer.id
+  elseif t.channel then args.channel = t.channel
   else args.to, args.pid, args.question_id = r.agent.block_id, r.agent.pid, r.hint end
   local next_id, key = next_key(self), destination(r)
   local result = act(self, r, "send", args)

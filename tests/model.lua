@@ -49,6 +49,24 @@ assert(#model.filter(data.list, 1, "Testing PAYMENTS fix/qa") == 1)
 assert(#model.filter(data.inbox, 1, "testing deploy") == 1)
 assert(#model.filter(data.list, 1, "testing review") == 0)
 
+-- Channel members share one row, even before the first post. It never asks
+-- for the user's attention, and stays in Agent activity after they post.
+a.channels, b.channels = { "qa" }, { "qa", "refunds" }
+machine.messages[4] = { thread = "#qa", channel = "qa", id = "p", from = "A", from_agent = a, to = "#qa", text = "Tests pass", sent = 4 }
+data = model.build(s)
+local qa, empty = model.filter(data.inbox, 4, "#qa")[1], model.filter(data.inbox, 4, "#refunds")[1]
+assert(qa.title == "#qa" and qa.preview:find("Tests pass") and #qa.members == 2 and not qa.need)
+assert(empty.preview == "No posts yet" and #empty.members == 1 and not empty.last)
+assert(#model.filter(data.list, 1, "#refunds") == 1)
+machine.messages[5] = { thread = "#qa", channel = "qa", id = "r", from = "user", to = "#qa", text = "Ship", sent = 5 }
+machine.messages[6] = { thread = "#old", channel = "old", id = "s", from = "gone", to = "#old", to_agent = b, text = "Bye", sent = 6 }
+data = model.build(s)
+assert(#model.filter(data.inbox, 3, "#qa") == 1 and #model.filter(data.inbox, 4, "#qa") == 1)
+local old = model.filter(data.inbox, 4, "#old")[1]
+assert(#old.members == 0 and model.who(old.last, "to"):find("only"))
+a.channels, b.channels = nil, nil
+for i = 6, 4, -1 do machine.messages[i] = nil end
+
 -- Two servers can have identical block, PID and message IDs.
 s.machines[2] = { host = "builder", agents = { a }, messages = { request }, readonly = true }
 data = model.build(s)

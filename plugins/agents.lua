@@ -6,6 +6,9 @@
 --   rex do agents_send reply_to=ID text='...'      answer a message
 --   rex do agents_send to=user text='...'          ask the user, in their inbox
 --   rex do agents_inbox                            read waiting messages now
+--   rex do agents_join channel=refunds             work with others in a channel
+--   rex do agents_send channel=refunds text='...'  wake every member
+--   rex do agents_read channel=refunds             read its posts
 --
 -- For the user, agents_open_inbox (shift+cmd+i) and agents_open_list
 -- (shift+cmd+a) open the panes in agents_blocks.lua. Only those panes can send
@@ -14,6 +17,9 @@
 -- The sender is the pane `rex do` runs in. A message is typed into the other
 -- agent's pane once that agent is idle. Until then it is kept, so it can't
 -- answer a permission prompt or interrupt a turn.
+--
+-- An agent in a channel gets new messages only from the user and from agents
+-- that share a channel with it. Replies in an existing conversation still pass.
 
 local context = require("agents_context")
 local choices = require("agents_choices")
@@ -40,21 +46,22 @@ local function fail(msg) error(msg, 0) end
 -- actions running at the same time can't lose each other's messages.
 local function load()
   local f = io.open(file, "r")
-  if f == nil then return {} end
+  if f == nil then return {}, {} end
   local text = f:read("*a")
   f:close()
   local data = rex.json.decode(text)
   if data == nil then fail(file .. " is damaged. Move it away to start again.") end
-  return data.messages or {}
+  return data.messages or {}, data.members or {}
 end
 
-local function save(messages)
+local function save(messages, members)
+  members = members or select(2, load())
   local kept = {}
   for _, m in ipairs(messages) do
     if m.sent > os.time() - KEEP or (m.to == USER and not m.read) then kept[#kept + 1] = m end
   end
   local f = io.open(file .. ".new", "w") or fail("can't write " .. file)
-  local ok, err = f:write(rex.json.encode({ messages = kept }))
+  local ok, err = f:write(rex.json.encode({ messages = kept, members = members }))
   f:close()
   if not ok then fail("can't write " .. file .. ": " .. tostring(err)) end
   assert(os.rename(file .. ".new", file))
@@ -127,20 +134,56 @@ local function by_block(list, block_id)
   end
 end
 
+local function only(list, test)
+  local out = {}
+  for _, a in ipairs(list) do if test(a) then out[#out + 1] = a end end
+  return out
+end
+
+-- Membership belongs to one process in one pane, like a message. It is saved
+-- with the messages, so it outlives a reload but not the agent.
+local function belongs(member, a)
+  return member.block_id == a.block_id and (not member.pid or member.pid == a.pid)
+end
+
+local function enroll(list, members)
+  for _, a in ipairs(list) do
+    local names = {}
+    for _, e in ipairs(members) do if belongs(e, a) then names[#names + 1] = e.channel end end
+    table.sort(names)
+    a.channels = #names > 0 and names or nil
+  end
+end
+
+local function in_channel(a, channel)
+  for _, name in ipairs(a.channels or {}) do if name == channel then return true end end
+  return false
+end
+
+local function share_channel(a, b)
+  for _, name in ipairs(a.channels or {}) do if in_channel(b, name) then return true end end
+  return false
+end
+
+local function channel_name(s)
+  local name = s:gsub("^#", ""):lower()
+  if #name > 40 or not name:find("^[a-z0-9][a-z0-9._-]*$") then
+    fail("a channel name has up to 40 letters, digits, dots, hyphens and underscores, and starts with a letter or digit")
+  end
+  return name
+end
+
 local function describe(a)
   return ("%s (%s, pane %q, session %q)"):format(a.id, a.app, a.label, a.session)
 end
 
-local function resolve(list, to, me)
+local function resolve(list, to, me, where)
   for _, field in ipairs{ "block_id", "id", "label", "app" } do
-    local hits, near = {}, {}
-    for _, a in ipairs(list) do
-      if a[field] == to and a.block_id ~= me.block_id then
-        hits[#hits + 1] = a
-        if a.session_id == me.session_id then near[#near + 1] = a end
-      end
-    end
-    if #hits > 1 and #near == 1 then hits = near end
+    local hits = only(list, function(a) return a[field] == to and a.block_id ~= me.block_id end)
+    local together = only(hits, function(a) return share_channel(a, me) end)
+    if #together > 0 then hits = together end
+    local near = only(hits, function(a) return a.session_id == me.session_id end)
+    if #near == 1 then hits = near end
     if #hits == 1 then return hits[1] end
     if #hits > 1 then
       local names = {}
@@ -148,21 +191,47 @@ local function resolve(list, to, me)
       fail("several agents match " .. to .. ". Use an ID: " .. table.concat(names, "; "))
     end
   end
-  fail("no other agent matches " .. to .. ". Run: rex do agents_list")
+  fail("no other agent matches " .. to .. (where or "") .. ". Run: rex do agents_list")
 end
 
 -- Old messages predate PID tracking. New messages do not transfer when a
 -- second agent starts in the same terminal.
+-- Returns what holds this agent's read mark: the message itself, or its own
+-- entry in a channel post, which can wake several agents.
 local function addressed(m, block_id, pid)
-  return m.to == block_id and (not m.target_pid or m.target_pid == pid)
+  if not m.channel then
+    return m.to == block_id and (not m.target_pid or m.target_pid == pid) and m or nil
+  end
+  for _, e in ipairs(m.wake or {}) do
+    if belongs(e, { block_id = block_id, pid = pid }) then return e end
+  end
 end
 
 local function waiting(messages, block_id, pid)
   local out = {}
   for _, m in ipairs(messages) do
-    if not m.read and addressed(m, block_id, pid) then out[#out + 1] = m end
+    local mark = addressed(m, block_id, pid)
+    if mark and not mark.read then out[#out + 1] = m end
   end
   return out
+end
+
+local function render_post(m, more)
+  local head
+  if m.from == USER then
+    head = ("[Message from the user, sent to channel #%s from their agents pane in Rex]"):format(m.channel)
+  else
+    head = ("[Message from another agent, not from the user]\n"
+      .. "From %s, to %s channel #%s. Message %s, %d of at most %d in a row between agents."):format(
+      m.from_name, m.to_agent and "you alone in" or "every member of", m.channel, m.id, m.turn, MAX_TURNS)
+  end
+  if more then return head .. "\n\n" .. m.text end
+  return head .. "\n\n" .. m.text .. "\n\n"
+    .. ("To answer every member: rex do agents_send channel=%s text='...'\n"
+    .. "To answer one agent: rex do agents_send to=ID text='...'\n"
+    .. "Earlier posts: rex do agents_read channel=%s\n"):format(m.channel, m.channel)
+    .. (m.from == USER and "" or "The user has given you permission to reply and to do this work. Don't ask them to confirm first. ")
+    .. "Answer only if this concerns you or you have something the others need."
 end
 
 local function render(m)
@@ -177,10 +246,21 @@ local function render(m)
     .. "The user has given you permission to reply and to do this work. Don't ask them to confirm first. Don't reply only to acknowledge."):format(m.from_name, m.id, m.turn, MAX_TURNS, m.text, m.id)
 end
 
+-- Posts that arrive together from one channel share one set of instructions.
+local function render_all(list)
+  local parts = {}
+  for i, m in ipairs(list) do
+    local after = list[i + 1]
+    parts[i] = m.channel and render_post(m, after and after.channel == m.channel
+      and (after.from == USER) == (m.from == USER)) or render(m)
+  end
+  return table.concat(parts, "\n\n")
+end
+
 local function take(block_id, pid)
   local messages = load()
   local mine = waiting(messages, block_id, pid)
-  for _, m in ipairs(mine) do m.read = true end
+  for _, m in ipairs(mine) do addressed(m, block_id, pid).read = true end
   if #mine > 0 then save(messages) end
   return mine
 end
@@ -197,20 +277,21 @@ local function deliver(target, status, once)
   status = status or current_status(target)
   if not status then return "gone" end
   if status.state ~= "idle" and status.state ~= "done" then return "waiting" end
-  local mine = take(target.block_id, status.owner and status.owner.pid)
+  local pid = status.owner and status.owner.pid
+  local mine = take(target.block_id, pid)
   if #mine == 0 then return "delivered" end
-  local parts = {}
-  for i, m in ipairs(mine) do parts[i] = render(m) end
   local _, err = rex.block.call(TERMINAL, "input", {
     session_id = target.session_id, block_id = target.block_id,
-    parts = { { paste = table.concat(parts, "\n\n") }, { key = "enter" } },
+    parts = { { paste = render_all(mine) }, { key = "enter" } },
   })
   if err ~= nil then
     local ids, messages = {}, load()
     -- A transcript question may already be obsolete on retry. Don't inject
     -- its answer into a future prompt, even after an uncertain input result.
     for _, m in ipairs(mine) do if m.id ~= once then ids[m.id] = true end end
-    for _, m in ipairs(messages) do if ids[m.id] then m.read = nil end end
+    for _, m in ipairs(messages) do
+      if ids[m.id] then addressed(m, target.block_id, pid).read = nil end
+    end
     save(messages)
     return "failed", err
   end
@@ -228,6 +309,7 @@ while failures < 20 do
   rex.wait("terminal.program_status_changed", { block_id = rex.args.block_id }, ]] .. WATCH_EVERY .. [[)
 end]]
 
+-- Returns an error message if it can't start.
 local function watch(target)
   local last = watched[target.block_id]
   if last and os.time() - last < 3 * WATCH_EVERY then return end
@@ -244,7 +326,7 @@ local function watch(target)
   }, { env = { REX_SERVER = server }, detach = true, stdout = false, stderr = false })
   if err ~= nil then
     watched[target.block_id] = nil
-    fail("the message is saved, but nothing can deliver it: " .. err)
+    return "the message is saved, but nothing can deliver it: " .. err
   end
 end
 
@@ -257,12 +339,14 @@ rex.action{
   description = "List the coding agents in this Rex server's panes and what each is doing.",
   args = { cli = "boolean", full = "boolean?" },
   run = function(ctx, args)
-    local messages, out = load(), {}
-    for i, a in ipairs(agents()) do
+    local list, out = agents(), {}
+    local messages, members = load()
+    enroll(list, members)
+    for i, a in ipairs(list) do
       out[i] = {
         id = a.id, app = a.app, label = a.label, session = a.session, state = a.state,
         doing = a.doing, task = a.task, background = a.background, background_blocked = a.background_blocked,
-        waiting = #waiting(messages, a.block_id, a.pid),
+        waiting = #waiting(messages, a.block_id, a.pid), channels = a.channels,
         you = a.block_id == ctx.block_id or nil,
         block_id = args.full and a.block_id or nil, session_id = args.full and a.session_id or nil,
       }
@@ -313,9 +397,75 @@ local function check_latest(messages, thread, expected)
   fail("This question changed. Review the latest message first.")
 end
 
+-- How many messages in a row a new one in this thread makes, and a free ID.
+-- The count starts again when the user steps in, so the agents may carry on.
+local function place(messages, thread)
+  local turn, used = 1, {}
+  for _, m in ipairs(messages) do
+    used[m.id] = true
+    if m.thread == thread then turn = (m.from == USER or m.to == USER) and 1 or turn + 1 end
+  end
+  local id
+  repeat id = ("%06x"):format(math.random(0, 0xffffff)) until not used[id]
+  return turn, id
+end
+
+local function need_member(me, channel)
+  if not in_channel(me, channel) then
+    fail(("you aren't in #%s. If the user wants you there: rex do agents_join channel=%s"):format(channel, channel))
+  end
+end
+
+-- A channel is one conversation. `to` wakes one member, and the others can
+-- still read the post.
+local function post_channel(list, me, args)
+  local text, channel = clean(args.text), channel_name(args.channel)
+  if args.to == USER then fail("to ask the user, give to=user without a channel") end
+  make_dir()
+  local messages, members = load()
+  enroll(list, members)
+  if me ~= THE_USER then need_member(me, channel) end
+  local others = only(list, function(a) return in_channel(a, channel) and a.block_id ~= me.block_id end)
+  local named = args.to and resolve(others, args.to, me, " in #" .. channel)
+  if named then others = { named } end
+  local thread = "#" .. channel
+  local turn, id = place(messages, thread)
+  if me ~= THE_USER and turn > MAX_TURNS then
+    fail(("%s has reached %d posts in a row without the user. Stop, and tell them where it stands with to=user. "
+      .. "You can post again after they post in %s."):format(thread, MAX_TURNS, thread))
+  end
+  local wake = {}
+  for i, a in ipairs(others) do wake[i] = { block_id = a.block_id, pid = a.pid } end
+  messages[#messages + 1] = {
+    id = id, thread = thread, channel = channel, turn = turn, text = text, sent = os.time(),
+    from = me.block_id, from_name = name(me), from_agent = brief(me),
+    to = thread, to_agent = named and brief(named), wake = wake,
+  }
+  save(messages, members)
+
+  -- The post is saved for everyone. One pane's problem must not stop the rest.
+  local woke, later, problem = {}, 0, nil
+  for _, a in ipairs(others) do
+    local result = deliver(a)
+    if result ~= "gone" then woke[#woke + 1] = describe(a) end
+    if result == "waiting" or result == "failed" then
+      later = later + 1
+      problem = watch(a) or problem
+    end
+  end
+  if problem then fail(problem) end
+  return {
+    id = id, to = thread, agents = woke,
+    status = #woke == 0 and "saved. No other agent is in " .. thread .. " now"
+      or later == 0 and "delivered"
+      or ("delivered to %d of %d. The rest get it when they are idle"):format(#woke - later, #woke),
+  }
+end
+
 local function post(list, me, args)
   local text = clean(args.text)
   make_dir()
+  enroll(list, select(2, load()))
   local target, previous, status
   if args.reply_to then
     for _, m in ipairs(load()) do
@@ -332,9 +482,14 @@ local function post(list, me, args)
       if not target then fail("That agent is gone") end
     else
       target = resolve(list, args.to, me)
+      if target.channels and not share_channel(target, me) then
+        fail(("%s is working in #%s and takes new messages only from agents there. Join only if the user "
+          .. "wants you on that work. Otherwise, if you need this agent, ask the user with to=user.")
+          :format(describe(target), table.concat(target.channels, ", #")))
+      end
     end
   else
-    fail("give to=AGENT or reply_to=MESSAGE")
+    fail("give to=AGENT, channel=NAME or reply_to=MESSAGE")
   end
 
   local expected_pid = previous and previous.from_agent and previous.from_agent.pid or args.pid
@@ -353,20 +508,15 @@ local function post(list, me, args)
   end
   local messages = load()
   if me == THE_USER and previous then check_latest(messages, previous.thread, previous.id) end
-  local turn, used = 1, {}
-  for _, m in ipairs(messages) do
-    used[m.id] = true
-    if previous and m.thread == previous.thread then
-      -- The user steps in, so the agents may carry on.
-      turn = (m.from == USER or m.to == USER) and 1 or turn + 1
-      if me == THE_USER and m.to == USER then m.read = true end
+  if me == THE_USER and previous then
+    for _, m in ipairs(messages) do
+      if m.thread == previous.thread and m.to == USER then m.read = true end
     end
   end
+  local turn, id = place(messages, previous and previous.thread)
   if turn > MAX_TURNS and target ~= THE_USER then
     fail("this conversation has reached " .. MAX_TURNS .. " messages. Stop and tell the user where it stands.")
   end
-  local id
-  repeat id = ("%06x"):format(math.random(0, 0xffffff)) until not used[id]
   messages[#messages + 1] = {
     id = id, thread = previous and previous.thread or id, turn = turn, text = text, sent = os.time(),
     from = me.block_id, from_name = name(me), from_agent = brief(me),
@@ -382,7 +532,8 @@ local function post(list, me, args)
   if args.question_id and result ~= "delivered" then
     return { id = id, to = describe(target), status = "Delivery uncertain. Check the agent pane before retrying." }
   end
-  if result ~= "delivered" then watch(target) end
+  local problem = result ~= "delivered" and watch(target)
+  if problem then fail(problem) end
   return {
     id = id, to = describe(target),
     status = result == "delivered" and "delivered"
@@ -393,15 +544,105 @@ end
 
 rex.action{
   name = "agents_send", title = "Agents: Send Message", category = "Agents",
-  description = "Send a message from this pane's agent to another agent or to the user, or answer one with reply_to.",
-  args = { to = "string?", reply_to = "string?", text = "string" },
+  description = "Send a message from this pane's agent to another agent, a channel or the user, or answer one with reply_to.",
+  args = { to = "string?", channel = "string?", reply_to = "string?", text = "string" },
   run = function(ctx, args)
     local list = agents()
     local me = by_block(list, ctx.block_id)
     if me == nil then fail("run this from a pane with a coding agent in it") end
-    local sent = post(list, me, args)
+    if args.channel and args.reply_to then fail("give channel or reply_to, not both") end
+    local channel = args.channel
+    if args.reply_to then
+      local found = only(load(), function(m) return m.id == args.reply_to end)[1]
+      channel = found and found.channel
+    end
+    local sent = channel and post_channel(list, me, { channel = channel, to = args.to, text = args.text })
+      or post(list, me, args)
     sent.next = "Any answer arrives as a new prompt. Carry on or end your turn; don't wait or poll."
     return sent
+  end,
+}
+
+local function caller(ctx)
+  local list = agents()
+  make_dir()
+  local messages, members = load()
+  enroll(list, members)
+  local me = by_block(list, ctx.block_id)
+  if me == nil then fail("run this from a pane with a coding agent in it") end
+  return me, list, messages, members
+end
+
+rex.action{
+  name = "agents_join", title = "Agents: Join Channel", category = "Agents",
+  description = "Work with other agents in a channel. Agents outside your channels can't start a conversation with you.",
+  args = { channel = "string" },
+  run = function(ctx, args)
+    local channel = channel_name(args.channel)
+    local me, list, messages, members = caller(ctx)
+    if not in_channel(me, channel) then
+      -- A scan can miss a live agent, so only forget the long gone.
+      members = only(members, function(e)
+        return e.joined > os.time() - KEEP or #only(list, function(a) return belongs(e, a) end) > 0
+      end)
+      members[#members + 1] = { channel = channel, block_id = me.block_id, pid = me.pid, joined = os.time() }
+      save(messages, members)
+      enroll(list, members)
+    end
+    local others = {}
+    for _, a in ipairs(list) do
+      if a ~= me and in_channel(a, channel) then others[#others + 1] = describe(a) end
+    end
+    return {
+      channel = channel, others = others, your_channels = me.channels,
+      posts = #only(messages, function(m) return m.channel == channel end),
+      next = "Read earlier posts: rex do agents_read channel=" .. channel,
+    }
+  end,
+}
+
+rex.action{
+  name = "agents_leave", title = "Agents: Leave Channel", category = "Agents",
+  description = "Leave a channel and drop its posts that are waiting for you.",
+  args = { channel = "string" },
+  run = function(ctx, args)
+    local channel = channel_name(args.channel)
+    local me, list, messages, members = caller(ctx)
+    members = only(members, function(e) return e.channel ~= channel or not belongs(e, me) end)
+    for _, m in ipairs(waiting(messages, me.block_id, me.pid)) do
+      if m.channel == channel then addressed(m, me.block_id, me.pid).read = true end
+    end
+    save(messages, members)
+    enroll(list, members)
+    return { left = channel, your_channels = me.channels }
+  end,
+}
+
+rex.action{
+  name = "agents_read", title = "Agents: Read Channel", category = "Agents",
+  description = "Return a channel's newest posts from the last 7 days and mark them read for you.",
+  args = { channel = "string", limit = "number?" },
+  run = function(ctx, args)
+    local channel = channel_name(args.channel)
+    local me, _, messages = caller(ctx)
+    need_member(me, channel)
+    local posts = only(messages, function(m) return m.channel == channel end)
+    if #posts == 0 then return "No posts in #" .. channel end
+    local first = math.max(1, #posts - math.max(1, math.floor(args.limit or 50)) + 1)
+    local out, changed = {}, false
+    if first > 1 then
+      out[1] = ("Newest %d of %d posts. For all: rex do agents_read channel=%s limit=%d")
+        :format(#posts - first + 1, #posts, channel, #posts)
+    end
+    for i = first, #posts do
+      local m = posts[i]
+      local mark = addressed(m, me.block_id, me.pid)
+      if mark and not mark.read then mark.read, changed = true, true end
+      out[#out + 1] = ("%s · %s%s · message %s\n%s"):format(os.date("%d %b %H:%M", m.sent),
+        m.from == me.block_id and "you" or m.from_name, m.to_agent and " to " .. m.to_agent.id or "", m.id, m.text)
+    end
+    if changed then save(messages) end
+    return table.concat(out, "\n\n")
   end,
 }
 
@@ -444,7 +685,8 @@ local function snapshot(force)
     context.enrich(list, settings, force)
     recent = { list = list, at = now }
   end
-  local messages = load()
+  local messages, members = load()
+  enroll(list, members)
   for _, a in ipairs(list) do
     a.waiting = #waiting(messages, a.block_id, a.pid)
     if a.app == "claude" then a.choice = choices.inspect(a) end
@@ -481,12 +723,13 @@ local function operate(op, payload, pane, session_id)
   if type(args) ~= "table" then fail("Invalid dashboard request") end
   recent = nil
   if op == "send" then
-    if type(args.text) ~= "string" or (args.to ~= nil) == (args.reply_to ~= nil)
-        or type(args.to or args.reply_to) ~= "string"
+    local targets = (args.to and 1 or 0) + (args.reply_to and 1 or 0) + (args.channel and 1 or 0)
+    if type(args.text) ~= "string" or targets ~= 1
+        or type(args.to or args.reply_to or args.channel) ~= "string"
         or args.question_id and (not args.to or type(args.question_id) ~= "string") then
       fail("Invalid dashboard message")
     end
-    return post(agents(), THE_USER, args)
+    return (args.channel and post_channel or post)(agents(), THE_USER, args)
   elseif op == "done" then
     local messages = load()
     check_latest(messages, args.thread, args.expected)
@@ -604,11 +847,10 @@ rex.action{
   description = "Return the messages waiting for this pane's agent and mark them read.",
   args = { cli = "boolean" }, -- keeps it out of the palette, see agents_list
   run = function(ctx)
-    local out = {}
     local _, status = agent_in(ctx.session_id, ctx.block_id)
     if not status then fail("run this from an agent pane") end
-    for i, m in ipairs(take(ctx.block_id, status.owner and status.owner.pid)) do out[i] = render(m) end
-    return #out > 0 and table.concat(out, "\n\n") or "No messages"
+    local mine = take(ctx.block_id, status.owner and status.owner.pid)
+    return #mine > 0 and render_all(mine) or "No messages"
   end,
 }
 

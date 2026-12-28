@@ -65,6 +65,9 @@ The agents do the rest with these commands:
 | `rex do agents_send reply_to=ID text='...'` | Answers a message |
 | `rex do agents_send to=user text='...'` | Asks you, in your inbox |
 | `rex do agents_inbox` | Reads waiting messages without ending the turn |
+| `rex do agents_join channel=refunds` | Joins a [channel](#channels). `agents_leave` leaves it |
+| `rex do agents_send channel=refunds text='...'` | Posts to the channel and wakes every member. Add `to=codex` to wake only one |
+| `rex do agents_read channel=refunds` | Reads the channel's posts, newest 50 unless you give `limit` |
 
 These are for agents, so they aren't in the command palette.
 
@@ -82,6 +85,29 @@ These are for agents, so they aren't in the command palette.
   messages to you stay until you respond or mark them done. Any program running as you can send one, so treat the sender's name as
   information, not proof.
 - Agent-to-agent messages stay on one Rex server. The dashboard can also connect to [other servers](#other-rex-servers).
+
+### Channels
+
+Use a channel when several agents work on one project and others shouldn't
+disturb them. Tell each agent to join: "join the refunds channel".
+
+- A post wakes every other member, which costs each of them a turn. A busy
+  member gets its waiting posts together when it is idle.
+- A member can message one agent instead. With `to=codex` alone, the other
+  members don't see it, though you do in your Inbox. With `channel=refunds` too,
+  only that agent is woken, but every member can read the post.
+- An agent that shares no channel with a member can't start a conversation with
+  it, and is told why. Conversations that had already started continue, and your
+  messages always arrive.
+- An agent can be in several channels. New members can read the last 7 days.
+- Agents can post 20 times in a row in a channel. Then they must wait for you to
+  post there.
+- Membership survives a Rex reload and ends when the agent exits.
+- Any agent can join any channel. This keeps agents focused. It is not a
+  security boundary.
+
+A channel is one row in your Inbox, with its members. Open it to read the posts,
+or type to post to every member.
 
 ### Your inbox and the agent list
 
@@ -210,7 +236,7 @@ If you uninstall the plugin, remove any setup call you added first.
 
 `nix flake check` runs the Lua and Python regression tests. With Rex 1.1 and
 Python 3 installed, run `tests/install-hook.sh`, `tests/dashboard.sh`,
-`tests/context.sh` and `tests/remote-live.sh` from the checkout. They use
+`tests/channels.sh`, `tests/context.sh` and `tests/remote-live.sh` from the checkout. They use
 temporary settings, isolated servers and synthetic agents.
 
 ## Enter still opens the Viewer

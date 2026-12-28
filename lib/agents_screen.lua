@@ -28,7 +28,7 @@ local function badge(r)
   if r.error then return "✗", "failed", bad end
   if r.blocked then return "◆", r.agent.kind or "blocked", ask end
   if r.hint then return "?", "possible", ask end
-  if r.thread then return " ", age(r.time), dim end
+  if r.thread then return " ", r.last and age(r.time) or "new", dim end
   if r.working then return "●", "working", blue end
   if r.unseen then return "✓", "unseen", good end
   return "○", r.agent.state or "ready", dim
@@ -107,6 +107,11 @@ local function lines_for(r, width, armed)
     end
   elseif r.thread then
     if r.machine.host then add(dim, r.machine.host) end
+    if r.channel then
+      add(dim, "In #" .. r.channel .. " · " .. (#r.members > 0 and table.concat(r.members, ", ") or "no agents now"))
+      lines[#lines + 1] = { normal, "" }
+      if not r.last then add(dim, r.preview) end
+    end
     for _, m in ipairs(r.messages) do
       add(m.from == "user" and ask or blue, model.who(m, "from") .. " → " .. model.who(m, "to") .. os.date("  %H:%M", m.sent))
       add(normal, m.text)
@@ -116,6 +121,7 @@ local function lines_for(r, width, armed)
     local a = r.agent
     add(bold, join(r.machine.host, model.name(a), a.label ~= "shell" and a.label ~= "" and a.session))
     add(dim, join(model.project(a), a.cwd))
+    if a.channels then add(dim, "In #" .. table.concat(a.channels, ", #")) end
     if r.pending then section("Waiting for your reply", r.pending.answer.text) end
     if r.hint then section("Possible question", a.question) end
     if a.waiting and a.waiting > 0 then add(dim, "Queued for this agent · " .. a.waiting) end
@@ -169,11 +175,12 @@ local function detail(self, f, x, y, width, height, field, changed)
   end
   if compose then
     local who = r.agent or r.answer and r.answer.from_agent
-    local title = changed and "Question changed · clear draft" or join(r.machine.host, model.name(who))
+    local title = changed and "Question changed · clear draft" or join(r.machine.host, r.channel and "#" .. r.channel or model.name(who))
     f:print(x, y + body, changed and bad or dim, cut("─ " .. title, width))
     f:print(x, y + body + 1, blue, "› ")
     local _, line = f:row(y + body + 1):cut_left(x + 1)
-    if field.text == "" then line:print(1, 1, dim, cut((r.thread or r.pending) and "Type your reply" or "Type a message", width - 2))
+    if field.text == "" then line:print(1, 1, dim, cut(r.channel and "Post to every member"
+      or (r.thread or r.pending) and "Type your reply" or "Type a message", width - 2))
     else line:field(field) end
   end
   if not c.wide then bar("Back", "back") end

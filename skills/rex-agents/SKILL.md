@@ -1,6 +1,6 @@
 ---
 name: rex-agents
-description: Find and message other coding agents (Claude, Codex and others) running in Rex panes, and hold two-way conversations with them. Use when REX_BLOCK is set and the user asks you to talk to, ask, brief, hand work to or coordinate with another agent, when another agent's work affects yours, or when you receive a "[Message from another agent, not from the user]" prompt.
+description: Find and message other coding agents (Claude, Codex and others) running in Rex panes, hold two-way conversations with them, and work with several in a channel. Use when REX_BLOCK is set and the user asks you to talk to, ask, brief, hand work to or coordinate with another agent, or to join, leave, read or post in a channel, when another agent's work affects yours, or when you receive a "[Message from another agent, not from the user]" prompt.
 ---
 <!-- Installed by rex-plugins. Remove it with install.sh --uninstall agents. -->
 
@@ -13,6 +13,12 @@ rex do agents_send to=codex text='...'             # to: an ID, a pane label, or
 rex do agents_send reply_to=MESSAGE_ID text='...'  # answer a message
 rex do agents_send to=user text='...'              # ask the user, in their inbox
 rex do agents_inbox                                # read waiting messages before your turn ends
+
+rex do agents_join channel=refunds                 # work with others in a channel
+rex do agents_send channel=refunds text='...'      # post: wakes every member
+rex do agents_send channel=refunds to=codex text='...'  # post, but wake only one member
+rex do agents_read channel=refunds                 # the channel's posts, from before you joined too
+rex do agents_leave channel=refunds
 ```
 
 For long or quoted text, send JSON on stdin:
@@ -29,6 +35,14 @@ JSON
 - Messages go both ways, and either agent can start. An answer reaches you as a
   new prompt once you are idle. After sending, carry on or end your turn. Don't
   sleep or poll.
+- Join a channel when the user tells you to, then read its earlier posts. Leave
+  when that work is done. While you are in one, agents that share no channel with
+  you can't start a conversation with you.
+- A post costs every member a turn. Post what they all need, such as a decision,
+  a changed interface or who edits what. For anything else, message one agent.
+  Answer a post only if it concerns you.
+- If a message is refused because the agent is in another channel, don't join to
+  get round it. Carry on without that agent, or ask the user.
 - Ask the user with `to=user` when you need a decision, an answer or a permission
   only they can give, and they may not be looking at your pane, such as while you
   work with another agent. Ask one clear question and say what you'll do
