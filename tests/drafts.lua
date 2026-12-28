@@ -1,56 +1,254 @@
-local classes,sent,agents,messages={},{},{},{}
+-- Synthetic Rex inputs with the production model, draft store, key and touch
+-- handlers, and renderer. No terminal, agent, user state or disk access.
+package.path = "lib/?.lua;" .. package.path
+local classes, actions, agents, messages = {}, {}, {}, {}
+local snapshot = { visible = true, machines = { { agents = agents, messages = messages } } }
+local offline, fail_send
 local function field(o)
- function o:insert(s) self.text=self.text..s end
- return o
+  function o:insert(s) self.text = self.text .. s end
+  function o:key(ev) if #ev.key == 1 then self:insert(ev.key) end end
+  return o
 end
-rex={
- tui={style=function(o) return o end,field=field},fs={home_dir=function()return "/unused" end,stat=function()return {mtime=1,size=#messages}end,read=function()return "" end},
- json={decode=function()return {messages=messages}end},
- time={monotonic=function()return 100 end},on=function()end,
- invoke=function(name,args)
-   if name=="agents_list" then return agents end
-   if name=="agents_user_go" then return true end
-   assert(name=="agents_user_send")
-   sent[#sent+1]=args
-   return {status="delivered"}
- end,
- block_type=function(o) classes[o.name:match("%w+$")]=o;o.on={};return o end
+rex = {
+  tui = { style = function(o) return o end, field = field },
+  text = {
+    width = function(s) return #s end,
+    truncate = function(s, n) return s:sub(1, n) end,
+    wrap = function(s, n)
+      local lines = {}
+      for i = 1, #s, n do lines[#lines + 1] = s:sub(i, i + n - 1) end
+      return lines
+    end,
+  },
+  json = { encode = function(t) return t end },
+  time = { monotonic = function() return 100 end },
+  on = function() end,
+  invoke = function(name, args)
+    if name == "agents_snapshot" then
+      if offline then return nil, "client action request: block_id requires session_id" end
+      return snapshot
+    end
+    assert(name == "agents_user")
+    local p = args.payload
+    if fail_send and args.op == "send" then return nil, "Not saved" end
+    actions[#actions + 1] = args
+    local thread
+    for _, m in ipairs(messages) do
+      if m.id == (p.reply_to or p.expected) then thread = m.thread end
+    end
+    for _, m in ipairs(messages) do
+      if m.thread == thread then m.read = true end
+    end
+    return { status = "delivered" }
+  end,
+  block_type = function(o)
+    classes[o.name:match("%w+$")], o.on = o, {}
+    return o
+  end,
 }
-package.path="lib/?.lua;"..package.path
 dofile("lib/agents_blocks.lua")
-local function instance(name)
- local o=setmetatable({cache={},state={},every=function(self,_,callback) self.tick=callback end,set_title=function()end},{__index=classes[name]})
- o:create()
- if name=="list" then o:tick() end
- return o
+
+local function instance(mode, width)
+  local f = { width = width, height = 20 }
+  function f:fill() self.draft = "" end
+  function f:print() end
+  function f:print_right() end
+  function f:row() return self end
+  function f:cut_left() return nil, self end
+  function f:field(o) self.draft = o.text end
+  local o = setmetatable({ cache = {}, state = {} }, { __index = classes[mode] })
+  function o:every(_, callback) self.tick = callback end
+  function o:set_title(title) self.title = title end
+  function o:render() self:draw(f); return f.draft end
+  function o:press(k) self:key{ key = k }; return self:render() end
+  function o:paste(text) self.on.paste(self, { text = text }); return self:render() end
+  function o:wheel(dy) self.on.mouse(self, { kind = "wheel", dy = dy, x = 1 }); return self:render() end
+  function o:tap(action, nth)
+    nth = nth or 1
+    for _, h in ipairs(self.cache.hits) do
+      if h.name == action then
+        nth = nth - 1
+        if nth == 0 then
+          self.on.mouse(self, { kind = "press", button = "left", x = h.x, y = h.y })
+          return self:render()
+        end
+      end
+    end
+    error("Missing button " .. action)
+  end
+  o:create()
+  o:render()
+  return o
 end
-for i=1,2 do
- local id=i==1 and "A" or "B"
- agents[i]={block_id=id,app="codex",label=id,session="project",state="idle",waiting=0}
- messages[i]={id="q"..id,thread=id,from=id,to="user",sent=100-i,text="need input"}
+
+for _, id in ipairs{ "A", "B" } do
+  agents[#agents + 1] = { block_id = id, id = id, app = "codex", session = "project", state = "idle" }
 end
-local list=instance('list')
-list.on.paste(list,{text="answer for A"})
-list.on.mouse(list,{kind="wheel",dy=1})
-list:key{key="enter"}
-assert(#sent==0)
-local inbox=instance('inbox')
-inbox:key{key="enter"}
-inbox.on.paste(inbox,{text="reply to qA"})
-inbox:key{key="esc"}
-inbox.on.mouse(inbox,{kind="wheel",dy=1})
-inbox:key{key="enter"}
-inbox:key{key="enter"}
-assert(#sent==0)
-local wide=instance('inbox')
-wide.cache.wide=true
-wide.on.paste(wide,{text="reply to qA"})
-wide:key{key="down"}
-wide:key{key="up"}
-assert(require("agents_drafts").get("t:A","qA").text~="")
-wide.on.paste(wide,{text="reply to qA"})
-messages[3]={id="qA2",thread="A",from="A",to="user",sent=101,text="new question"}
-wide:tick()
-wide:key{key="enter"}
-assert(#sent==0)
-print("ok")
+local list = instance("list", 110)
+assert(list:paste("for A") == "for A")
+assert(list:wheel(1) == "")
+list:press("enter")
+assert(#actions == 1 and actions[1].op == "go" and actions[1].payload.block_id == "B")
+assert(list:press("up") == "for A")
+fail_send = true
+assert(list:press("enter") == "for A")
+fail_send = false
+assert(list:press("enter") == "")
+assert(actions[2].payload.to == "A" and actions[2].payload.text == "for A")
+
+local function ask(from, thread, text)
+  local m = { id = "q" .. (#messages + 1), thread = thread, from = from, to = "user", text = text, sent = #messages + 1 }
+  messages[#messages + 1] = m
+  return m
+end
+local b = ask("B", "b", "Ship beta?")
+local a = ask("A", "a", "Ship stable?")
+local inbox = instance("inbox", 40)
+inbox:tap("pick")
+assert(inbox:paste("for stable") == "for stable")
+inbox:tap("back")
+inbox:wheel(1)
+assert(inbox:press("enter") == "")
+inbox:press("enter")
+assert(#actions == 2)
+assert(inbox:tap("skip") == "for stable")
+list:tick()
+assert(list:render() == "for stable")
+assert(list:press("down") == "")
+assert(list:press("up") == "for stable")
+
+-- New explicit request in the same thread. Sending or dismissing the old
+-- question must never acknowledge the replacement.
+local newer = ask("A", "a", "Publish now?")
+inbox:tick()
+assert(inbox:press("enter") == "for stable" and #actions == 2)
+inbox:press("ctrl+d")
+assert(not newer.read and not a.read and #actions == 2)
+inbox:tap("clear")
+inbox:paste("Hold")
+inbox:tap("send")
+assert(actions[3].payload.reply_to == newer.id and actions[3].payload.text == "Hold")
+assert(inbox.cache.current.thread == b.thread and inbox.state.open)
+inbox:tap("done")
+assert(actions[4].payload.expected == b.id)
+
+-- A narrow screen scrolls back from the end of a thread. Enter on a
+-- selected agent with no draft jumps to that agent, as on a wide screen.
+local long = ask("B", "long", ("old text "):rep(180))
+local narrow = instance("inbox", 40)
+narrow:press("enter")
+narrow:press("up")
+assert(narrow.cache.scroll == 1)
+narrow:wheel(1)
+assert(narrow.cache.scroll == 0)
+narrow:press("pageup")
+assert(narrow.cache.scroll == 8)
+narrow:press("pagedown")
+assert(narrow.cache.scroll == 0)
+local phone = instance("list", 40)
+phone:press("enter")
+assert(actions[5].op == "go" and actions[5].payload.block_id == "B")
+phone:press("right")
+assert(phone.state.open)
+phone:press("left")
+assert(not phone.state.open)
+phone:tap("filter")
+phone:paste("old text")
+phone:tap("pick")
+assert(phone.state.open and not phone.cache.finding)
+phone:tap("back")
+assert(not phone.state.open and phone.cache.search.text == "old text")
+phone:press("esc")
+assert(phone.cache.search.text == "")
+
+-- A second thread can take over the agent's preview, never its draft.
+local pinned = instance("list", 110)
+pinned:paste("answer to long")
+local other = ask("B", "new", "Something else?")
+pinned:tick()
+assert(pinned:render() == "answer to long")
+pinned:press("enter")
+assert(actions[6].payload.reply_to == long.id and not other.read)
+
+-- A process exits while typing and the next row has its own unsent draft.
+local changing = instance("list", 110)
+changing:paste("only for B")
+changing:press("down")
+changing:paste("only for A")
+local previous = table.remove(agents, 1)
+changing:tick()
+changing:tick()
+changing:press("enter")
+assert(#actions == 6)
+table.insert(agents, 1, previous)
+changing:tick()
+assert(changing:render() == "only for A")
+local direct = ask("A", "from-a", "A new question")
+changing:tick()
+assert(changing:render() == "only for A")
+changing:press("enter")
+assert(actions[7].payload.to == "A" and not direct.read)
+
+-- A remote process with the same IDs uses its own draft. Read-only
+-- snapshots must not accept invisible text that could be sent later.
+local remote = { host = "other", agents = agents, messages = messages, readonly = true }
+snapshot.machines[2] = remote
+local cross = instance("list", 110)
+cross:press("ctrl+f")
+cross:paste("other")
+cross:press("enter")
+assert(cross.cache.current.machine == remote)
+cross:paste("invisible")
+cross:press("enter")
+assert(#actions == 7)
+remote.readonly = false
+cross:tick()
+assert(cross:render() == "")
+cross:paste("remote")
+cross:press("enter")
+assert(actions[8].host == "other" and actions[8].payload.text == "remote")
+snapshot.machines[2] = nil
+
+-- Touch controls must be armed, show the entire prompt, and disarm if
+-- that prompt changes even when the process and block are unchanged.
+snapshot.machines[1] = { agents = { agents[1] }, messages = {} }
+local agent = agents[1]
+agent.state = "blocked"
+agent.choice = { block_id = "A", pid = 123, text = ("full command "):rep(120),
+  options = { "Yes", "No" }, updated_at = "now" }
+local chooser = instance("inbox", 40)
+chooser:tap("pick")
+chooser:tap("choose")
+chooser:press("1")
+assert(not chooser.cache.read_all and #actions == 8)
+for _ = 1, 5 do
+  if chooser.cache.read_all then break end
+  chooser:tap("scroll")
+end
+assert(chooser.cache.read_all)
+agent.choice = { block_id = "A", pid = 123, text = "different command",
+  options = { "Yes", "No" }, updated_at = "later" }
+chooser:tick()
+assert(not chooser.cache.armed and #actions == 8)
+chooser:render()
+chooser:tap("choose")
+chooser:tap("number", 2)
+assert(actions[9].op == "choose" and actions[9].payload.n == 2)
+
+-- Opening the selected result explicitly clears its unseen marker.
+agent.state, agent.choice = "done", nil
+local seen = instance("list", 40)
+assert(seen.cache.current.unseen)
+seen:press("right")
+seen:tick()
+assert(not seen.cache.current.unseen)
+
+-- First Rex invocation can precede the session attaching to the block.
+offline = true
+local connecting = instance("list", 40)
+assert(not connecting.cache.notice)
+connecting:press("tab")
+offline = false
+connecting:tick()
+assert(connecting.cache.current)
+print("Drafts and navigation passed")

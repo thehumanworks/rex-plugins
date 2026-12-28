@@ -18,4 +18,8 @@ function M.clear(key)
   drafts[key] = nil
 end
 
+function M.has(key)
+  return drafts[key] and drafts[key].field.text ~= ""
+end
+
 return M

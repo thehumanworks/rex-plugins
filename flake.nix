@@ -38,6 +38,19 @@
         }
       );
 
+      checks = forEachSupportedSystem (
+        { pkgs, ... }:
+        {
+          agents = pkgs.runCommand "agents-tests" { nativeBuildInputs = [ pkgs.lua ]; } ''
+            cd ${self}
+            for test in tests/*.lua; do
+              lua "$test"
+            done
+            touch "$out"
+          '';
+        }
+      );
+
       devShells = forEachSupportedSystem (
         { pkgs, system }:
         {

@@ -15,6 +15,13 @@
 -- agent's pane once that agent is idle. Until then it is kept, so it can't
 -- answer a permission prompt or interrupt a turn.
 
+local context = require("agents_context")
+local choices = require("agents_choices")
+local remote = require("agents_remote")
+local notifications = require("agents_notifications")
+local settings, tasks = {}, {}
+local recent -- short-lived agent scan shared by open dashboard panes
+
 local TERMINAL = "com.superlogical.terminal"
 local PLUGIN = "thehumanworks.agents" -- the panes
 local USER = "user"
@@ -74,7 +81,16 @@ local AGENTS = {
 local function agent_in(session_id, block_id)
   local s = rex.block.call(TERMINAL, "program_status", { session_id = session_id, block_id = block_id })
   for _, r in ipairs(s and s.records or {}) do
-    if r.id == nil and AGENTS[r.app] then return AGENTS[r.app], r end
+    if r.id == nil and AGENTS[r.app] then
+      local background, blocked = {}, false
+      for _, child in ipairs(s.records) do
+        if child.id and (child.state == "working" or child.state == "blocked") then
+          blocked = blocked or child.state == "blocked"
+          background[#background + 1] = child.state .. " · " .. one_line(child.title or child.msg or child.id)
+        end
+      end
+      return AGENTS[r.app], r, background, blocked
+    end
   end
 end
 
@@ -86,11 +102,16 @@ local function agents()
     local list = rex.call("session.list_blocks", { session_id = s.session_id })
     for _, b in ipairs(list and list.blocks or {}) do
       if b.creator_name == TERMINAL then
-        local app, status = agent_in(s.session_id, b.block_id)
+        local app, status, background, blocked = agent_in(s.session_id, b.block_id)
         if app then
+          local pid = status.owner and status.owner.pid
+          local task = tasks[b.block_id]
           found[#found + 1] = {
             block_id = b.block_id, session_id = s.session_id, id = short(b.block_id),
             app = app, label = one_line(b.label), session = one_line(s.label),
+            pid = pid, kind = status.kind, updated_at = status.updated_at,
+            background = background, background_blocked = blocked,
+            task = task and task.pid == pid and task.text or nil,
             state = status.state, doing = status.msg and one_line(status.msg) or nil,
           }
         end
@@ -130,10 +151,16 @@ local function resolve(list, to, me)
   fail("no other agent matches " .. to .. ". Run: rex do agents_list")
 end
 
-local function waiting(messages, block_id)
+-- Old messages predate PID tracking. New messages do not transfer when a
+-- second agent starts in the same terminal.
+local function addressed(m, block_id, pid)
+  return m.to == block_id and (not m.target_pid or m.target_pid == pid)
+end
+
+local function waiting(messages, block_id, pid)
   local out = {}
   for _, m in ipairs(messages) do
-    if m.to == block_id and not m.read then out[#out + 1] = m end
+    if not m.read and addressed(m, block_id, pid) then out[#out + 1] = m end
   end
   return out
 end
@@ -150,20 +177,27 @@ local function render(m)
     .. "The user has given you permission to reply and to do this work. Don't ask them to confirm first. Don't reply only to acknowledge."):format(m.from_name, m.id, m.turn, MAX_TURNS, m.text, m.id)
 end
 
-local function take(block_id)
+local function take(block_id, pid)
   local messages = load()
-  local mine = waiting(messages, block_id)
+  local mine = waiting(messages, block_id, pid)
   for _, m in ipairs(mine) do m.read = true end
   if #mine > 0 then save(messages) end
   return mine
 end
 
--- Returns "delivered", "waiting", "gone", or "failed" and an error message.
-local function deliver(target)
+local function current_status(target)
   local app, status = agent_in(target.session_id, target.block_id)
-  if app == nil then return "gone" end
+  if not app or target.app and app ~= target.app then return end
+  if target.pid and (not status.owner or status.owner.pid ~= target.pid) then return end
+  return status
+end
+
+-- Returns "delivered", "waiting", "gone", or "failed" and an error message.
+local function deliver(target, status, once)
+  status = status or current_status(target)
+  if not status then return "gone" end
   if status.state ~= "idle" and status.state ~= "done" then return "waiting" end
-  local mine = take(target.block_id)
+  local mine = take(target.block_id, status.owner and status.owner.pid)
   if #mine == 0 then return "delivered" end
   local parts = {}
   for i, m in ipairs(mine) do parts[i] = render(m) end
@@ -173,7 +207,9 @@ local function deliver(target)
   })
   if err ~= nil then
     local ids, messages = {}, load()
-    for _, m in ipairs(mine) do ids[m.id] = true end
+    -- A transcript question may already be obsolete on retry. Don't inject
+    -- its answer into a future prompt, even after an uncertain input result.
+    for _, m in ipairs(mine) do if m.id ~= once then ids[m.id] = true end end
     for _, m in ipairs(messages) do if ids[m.id] then m.read = nil end end
     save(messages)
     return "failed", err
@@ -221,12 +257,27 @@ rex.action{
     for i, a in ipairs(agents()) do
       out[i] = {
         id = a.id, app = a.app, label = a.label, session = a.session, state = a.state,
-        doing = a.doing, waiting = #waiting(messages, a.block_id),
+        doing = a.doing, task = a.task, background = a.background, background_blocked = a.background_blocked,
+        waiting = #waiting(messages, a.block_id, a.pid),
         you = a.block_id == ctx.block_id or nil,
         block_id = args.full and a.block_id or nil, session_id = args.full and a.session_id or nil,
       }
     end
     return out
+  end,
+}
+
+rex.action{
+  name = "agents_task", title = "Agents: Describe Current Task", category = "Agents",
+  description = "Set the task shown on your agent row until the process exits or Rex reloads.",
+  args = { text = "string" },
+  run = function(ctx, args)
+    local a = by_block(agents(), ctx.block_id)
+    if not a then fail("run this from an agent pane") end
+    if #args.text > 500 then fail("task is over 500 bytes") end
+    tasks[a.block_id] = args.text:find("%S") and { pid = a.pid, text = one_line(args.text) } or nil
+    recent = nil
+    return { ok = true }
   end,
 }
 
@@ -244,23 +295,9 @@ local THE_USER = { block_id = USER }
 local function name(who) return who == THE_USER and "the user" or describe(who) end
 
 local function brief(who)
-  return who ~= THE_USER and { id = who.id, app = who.app, session = who.session } or nil
+  return who ~= THE_USER and { id = who.id, app = who.app, session = who.session, label = who.label, pid = who.pid } or nil
 end
 
--- A macOS notification, as in Rex's Lua Events page. The text is an argument,
--- not part of the script.
-local function notify(title, text)
-  local f = io.open("/usr/bin/osascript", "r")
-  if f == nil then return end
-  f:close()
-  rex.exec.start({
-    "/usr/bin/osascript", "-e", "on run argv",
-    "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run",
-    title, one_line(text):sub(1, 200),
-  }, { detach = true, stdout = false, stderr = false })
-end
-
--- Saves a message from `me` and delivers it. `args` has text, and to or reply_to.
 local function check_latest(messages, thread, expected)
   for i = #messages, 1, -1 do
     local m = messages[i]
@@ -275,10 +312,10 @@ end
 local function post(list, me, args)
   local text = clean(args.text)
   make_dir()
-  local target, previous
+  local target, previous, status
   if args.reply_to then
     for _, m in ipairs(load()) do
-      if m.id == args.reply_to and m.to == me.block_id then previous = m end
+      if m.id == args.reply_to and addressed(m, me.block_id, me.pid) then previous = m end
     end
     if previous == nil then fail("no message " .. args.reply_to .. " was sent to you") end
     target = previous.from == USER and THE_USER or by_block(list, previous.from)
@@ -286,11 +323,30 @@ local function post(list, me, args)
   elseif args.to == USER and me ~= THE_USER then
     target = THE_USER
   elseif args.to then
-    target = resolve(list, args.to, me)
+    if me == THE_USER then
+      target = by_block(list, args.to)
+      if not target then fail("That agent is gone") end
+    else
+      target = resolve(list, args.to, me)
+    end
   else
     fail("give to=AGENT or reply_to=MESSAGE")
   end
 
+  local expected_pid = previous and previous.from_agent and previous.from_agent.pid or args.pid
+  if expected_pid and expected_pid ~= target.pid then fail("The agent in this pane changed") end
+  if target ~= THE_USER then
+    -- Match all panes again to rule out ambiguous or resumed transcripts.
+    if args.question_id then context.enrich(list, settings, true) end
+    -- Check the recipient before acknowledging any questions. Finish all
+    -- yielding calls here, then save and attempt delivery as one operation.
+    status = current_status(target)
+    if not status then fail("The agent in this pane changed") end
+    if args.question_id and (target.question_id ~= args.question_id or not target.pid
+        or status.updated_at ~= target.updated_at or status.state ~= "idle" and status.state ~= "done") then
+      fail("This question changed. Review the latest message first.")
+    end
+  end
   local messages = load()
   if me == THE_USER and previous then check_latest(messages, previous.thread, previous.id) end
   local turn, used = 1, {}
@@ -310,21 +366,24 @@ local function post(list, me, args)
   messages[#messages + 1] = {
     id = id, thread = previous and previous.thread or id, turn = turn, text = text, sent = os.time(),
     from = me.block_id, from_name = name(me), from_agent = brief(me),
-    to = target.block_id, to_agent = brief(target),
+    to = target.block_id, to_agent = brief(target), target_pid = target.pid,
   }
   save(messages)
 
   if target == THE_USER then
-    notify(me.app .. " asks you (" .. me.session .. ")", text)
+    notifications.notify(settings, messages[#messages], load)
     return { id = id, to = USER, status = "in the user's inbox" }
   end
-  local result, why = deliver(target)
+  local result, why = deliver(target, status, args.question_id and id)
+  if args.question_id and result ~= "delivered" then
+    return { id = id, to = describe(target), status = "Delivery uncertain. Check the agent pane before retrying." }
+  end
   if result ~= "delivered" then watch(target) end
   return {
     id = id, to = describe(target),
     status = result == "delivered" and "delivered"
       or result == "failed" and "saved, and will be tried again: " .. why
-      or "saved. It will be delivered when they are idle; they are " .. target.state .. " now",
+      or "saved. It will be delivered when they are idle; they are " .. status.state .. " now",
   }
 end
 
@@ -352,47 +411,128 @@ local function from_user(ctx)
   fail("only the user can do this, from the Agents or Inbox pane")
 end
 
-rex.action{
-  name = "agents_user_send", title = "Agents: Send as the User", category = "Agents",
-  description = "Used by the Agents and Inbox panes.",
-  args = { to = "string?", reply_to = "string?", text = "string" },
-  run = function(ctx, args)
-    from_user(ctx)
-    return post(agents(), THE_USER, args)
-  end,
-}
+-- Only the two UI blocks may read transcripts or act for the user locally.
+-- The bridge is separately enabled on a trusted destination server.
+local function snapshot(force)
+  local now = rex.time.monotonic()
+  local list
+  if not force and recent and now - recent.at < 0.75 then
+    list = recent.list
+  else
+    list = agents()
+    context.enrich(list, settings, force)
+    for _, a in ipairs(list) do
+      if a.state == "blocked" then a.choice = choices.inspect(a) end
+    end
+    recent = { list = list, at = now }
+  end
+  local messages = load()
+  for _, a in ipairs(list) do
+    a.waiting = #waiting(messages, a.block_id, a.pid)
+  end
+  return { agents = list, messages = messages }
+end
 
-rex.action{
-  name = "agents_user_done", title = "Agents: Mark Conversation Done", category = "Agents",
-  description = "Used by the Inbox pane: stop showing a conversation as waiting for the user.",
-  args = { thread = "string", expected = "string" },
-  run = function(ctx, args)
-    from_user(ctx)
+local function focus(a, client, same_session)
+  if not same_session and not client then fail("Connect the Rex app to that server first") end
+  local _, err = rex.session.focus_block{ session_id = a.session_id, block_id = a.block_id }
+  if err then fail(err) end
+  if not same_session then
+    _, err = rex.call("client.perform", {
+      client_id = client, action = "session.select", args = { session_id = a.session_id },
+    })
+    if err then fail(err) end
+  end
+end
+
+local function single_app()
+  local clients = rex.call("client.list", { kinds = { "app" } })
+  local id
+  for _, c in ipairs(clients and clients.clients or {}) do
+    if c.connection_state ~= "lost" then
+      if id then fail("Several apps are connected. Open the remote pane in your app.") end
+      id = c.client_id
+    end
+  end
+  return id
+end
+
+local function operate(op, payload, pane, session_id)
+  local args = payload and rex.json.decode(payload)
+  if type(args) ~= "table" then fail("Invalid dashboard request") end
+  recent = nil
+  if op == "send" then
+    if type(args.text) ~= "string" or (args.to ~= nil) == (args.reply_to ~= nil)
+        or type(args.to or args.reply_to) ~= "string"
+        or args.question_id and (not args.to or type(args.question_id) ~= "string") then
+      fail("Invalid dashboard message")
+    end
+    return post(agents(), THE_USER, args)
+  elseif op == "done" then
     local messages = load()
     check_latest(messages, args.thread, args.expected)
     for _, m in ipairs(messages) do
       if m.thread == args.thread and m.to == USER then m.read = true end
     end
     save(messages)
+  elseif op == "go" or op == "choose" then
+    local a = by_block(agents(), args.block_id)
+    if not a then fail("That agent has gone") end
+    if op == "choose" then
+      local ok, err = choices.answer(a, args.choice, args.n)
+      if not ok then fail(err) end
+    else
+      local client
+      if pane then client = pane.owner else client = single_app() end
+      focus(a, client, a.session_id == session_id)
+    end
+  else
+    fail("Unknown dashboard action")
+  end
+  return { ok = true }
+end
+
+rex.action{
+  name = "agents_bridge", title = "Agents: Remote Dashboard Request", category = "Agents",
+  args = { op = "string", payload = "string?" },
+  run = function(ctx, args)
+    if ctx.block_id or ctx.session_id or (settings.bridge ~= "read" and settings.bridge ~= "control") then
+      fail("Remote dashboard access is disabled or the request came from a pane")
+    end
+    if args.op == "snapshot" then
+      local result = snapshot()
+      result.readonly = settings.bridge == "read"
+      return result
+    end
+    if settings.bridge ~= "control" then fail("This dashboard is read-only") end
+    return operate(args.op, args.payload)
   end,
 }
 
 rex.action{
-  name = "agents_user_go", title = "Agents: Go to Agent", category = "Agents",
-  description = "Used by the Agents and Inbox panes: show an agent's pane in the app being used.",
-  args = { block_id = "string" },
+  name = "agents_snapshot", title = "Agents: Refresh Dashboard", category = "Agents",
+  args = { thread = "string?", force = "boolean?" },
+  run = function(ctx, args)
+    from_user(ctx)
+    local visible = notifications.is_visible(ctx.block_id, ctx.session_id)
+    notifications.visible(args.thread, ctx.block_id, ctx.session_id, visible)
+    local machines = { snapshot(args.force) }
+    for _, m in ipairs(remote.collect(settings, args.force)) do machines[#machines + 1] = m end
+    return { machines = machines, visible = visible }
+  end,
+}
+
+rex.action{
+  name = "agents_user", title = "Agents: Dashboard Action", category = "Agents",
+  args = { host = "string?", op = "string", payload = "string" },
   run = function(ctx, args)
     local pane = from_user(ctx)
-    local a = by_block(agents(), args.block_id)
-    if a == nil then fail("that agent has gone") end
-    local _, err = rex.session.focus_block{ session_id = a.session_id, block_id = a.block_id }
-    if err ~= nil then fail(err) end
-    if a.session_id == ctx.session_id then return end
-    if pane.owner == nil then fail("no app is using this pane") end
-    _, err = rex.call("client.perform", {
-      client_id = pane.owner, action = "session.select", args = { session_id = a.session_id },
-    })
-    if err ~= nil then fail(err) end
+    if args.host then
+      local result, err = remote.call(settings, args.host, { op = args.op, payload = args.payload })
+      if not result then fail(err) end
+      return result
+    end
+    return operate(args.op, args.payload, pane, ctx.session_id)
   end,
 }
 
@@ -445,7 +585,9 @@ rex.action{
   description = "Return the messages waiting for this pane's agent and mark them read.",
   run = function(ctx)
     local out = {}
-    for i, m in ipairs(take(ctx.block_id)) do out[i] = render(m) end
+    local _, status = agent_in(ctx.session_id, ctx.block_id)
+    if not status then fail("run this from an agent pane") end
+    for i, m in ipairs(take(ctx.block_id, status.owner and status.owner.pid)) do out[i] = render(m) end
     return #out > 0 and table.concat(out, "\n\n") or "No messages"
   end,
 }
@@ -462,3 +604,5 @@ rex.action{
     return result
   end,
 }
+
+return { setup = function(options) settings = options end }

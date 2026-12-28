@@ -1,485 +1,352 @@
 -- rex-plugins: agents
--- The Agents and Inbox panes. agents.lua declares this file with rex.plugin,
--- keeps the messages and does everything that changes something.
-
+-- Both panes use the same decisions, drafts, navigation and detail renderer.
+local model = require("agents_model")
 local drafts = require("agents_drafts")
-local st = rex.tui.style
-local S = {
-  plain = st{}, bold = st{ bold = true }, dim = st{ dim = true },
-  you = st{ fg = "#d08a2e", bold = true }, agent = st{ fg = "#4a86e8", bold = true },
-  bad = st{ fg = "#e0566f" }, good = st{ fg = "#4f9d57" },
-  picked = st{ reverse = true }, button = st{ reverse = true, bold = true },
+local screen = require("agents_screen")
+local Inbox = rex.block_type{
+  name = "thehumanworks.agents.inbox", title = "Agent Inbox",
+  description = "Requests, conversations and agent activity.",
 }
-local STATE = {
-  working = { "●", S.agent }, blocked = { "◆", S.you }, idle = { "○", S.dim },
-  done = { "✓", S.good }, failed = { "✗", S.bad }, error = { "✗", S.bad },
+local List = rex.block_type{
+  name = "thehumanworks.agents.list", title = "Agents",
+  description = "Tasks, status and messages across Rex servers.",
 }
-local STATE_TEXT = { blocked = "needs you", idle = "ready", done = "ready" }
-local USER = "user"
 
-local file = (os.getenv("XDG_STATE_HOME") or rex.fs.home_dir() .. "/.local/state") .. "/rex-agents/messages.json"
-
--- Goes up when an agent starts, stops or changes state.
-local changes = 0
-for _, event in ipairs{ "terminal.program_status_changed", "terminal.program_status_removed", "block_closed", "session_destroyed" } do
-  rex.on(event, function() changes = changes + 1 end)
-end
-
-local function flat(s) return (tostring(s or ""):gsub("%s+", " ")) end
-
-local function cut(s, width) return rex.text.truncate(s, math.max(0, width)) end
-
-local function ago(t)
-  local s = math.max(0, os.time() - t)
-  if s < 60 then return "now" end
-  if s < 3600 then return math.floor(s / 60) .. "m" end
-  if s < 86400 then return math.floor(s / 3600) .. "h" end
-  return math.floor(s / 86400) .. "d"
-end
-
-local function who(m, side)
-  if m[side] == USER then return "You" end
-  local a = m[side .. "_agent"]
-  if a then return a.app .. " · " .. a.session end
-  -- Messages from before the panes existed.
-  return side == "from" and (m.from_name or ""):match("%((%w+)") or "agent"
-end
-
--- Drawing ---------------------------------------------------------------
-
--- A button at the bottom of the pane. Tapping it calls `run`.
-local function button(self, f, x, y, top, label, run)
-  local text = " " .. label .. " "
-  local w = rex.text.width(text)
-  if x + w - 1 > f.width then return x end
-  f:print(x, y, S.button, text)
-  self.cache.hits[#self.cache.hits + 1] = { x = x, w = w, y = top + y, run = run }
-  return x + w + 1
-end
-
--- Two lines for each item, scrolled so that the selected one shows.
-local function rows(self, f, top, items, selected, draw, pick)
-  local fit = math.max(1, math.floor(f.height / 2))
-  local at = 1
-  for i, item in ipairs(items) do if item.key == selected then at = i end end
-  local first = math.min(self.cache.first or 1, math.max(1, #items - fit + 1))
-  if at < first then first = at elseif at >= first + fit then first = at - fit + 1 end
-  self.cache.first = first
-  for i = first, math.min(#items, first + fit - 1) do
-    local item, y = items[i], (i - first) * 2 + 1
-    local mark = item.key == selected
-    local left, right, below = draw(item)
-    right = " " .. right .. " "
-    local room = f.width - 3 - rex.text.width(right)
-    f:print(1, y, mark and S.bold or S.plain, mark and "▌" or " ")
-    f:print(2, y, left.style, left.mark .. " ")
-    f:print(4, y, mark and S.bold or S.plain, cut(left.text, room))
-    f:print_right(y, left.right_style or S.dim, right)
-    if y < f.height then
-      f:print(1, y + 1, S.bold, mark and "▌" or " ")
-      f:print(4, y + 1, S.dim, cut(flat(below), f.width - 4))
-    end
-    self.cache.hits[#self.cache.hits + 1] = { x = 1, w = f.width, y = top + y, h = 2, run = function() pick(item) end }
-  end
-end
-
-local function editor(self)
-  local key = self.state.agent and ("a:" .. self.state.agent) or ("t:" .. (self.state.thread or ""))
-  local id
-  for _, t in ipairs(self.cache.threads or {}) do
-    if t.key == self.state.thread and t.answer then id = t.answer.id end
-  end
-  return drafts.get(key, id)
-end
-
--- The line to type on. Typing always goes here, so letters aren't shortcuts.
-local function compose(self, f, hint)
-  f:print(1, 1, S.dim, ("─"):rep(f.width))
-  f:print(1, 2, S.agent, "› ")
-  local _, line = f:row(2):cut_left(2)
-  if editor(self).text == "" then line:print(1, 1, S.dim, cut(hint, line.width)) end
-  if editor(self).text ~= "" then line:field((editor(self))) end
-end
-
-local function header(self, f, title, note)
-  f:print(2, 1, S.bold, title)
-  f:print_right(1, S.dim, note .. " ")
-end
-
--- Shows how the last thing went, for a few seconds.
 local function say(self, text, bad)
-  self.cache.said = { text = flat(text), bad = bad, at = rex.time.monotonic() }
-end
-
-local function said(self, f, y)
-  local s = self.cache.said
-  if s and rex.time.monotonic() - s.at < 6 then
-    f:print(1, y, s.bad and S.bad or S.good, cut(" " .. s.text, f.width))
-    return true
-  end
+  self.cache.notice = { text = tostring(text), bad = bad, until_at = rex.time.monotonic() + 5 }
 end
 
 local function invoke(self, name, args)
   local result, err = rex.invoke(name, args)
-  if err ~= nil then
-    err = tostring(err):gsub('^stream response "[^"]*" failed: ', ""):gsub(" %(status=%d+ code=[%w_]+%)$", "")
-    say(self, err, true)
-    return nil, err
+  if err then
+    -- A block can be created before it belongs to a session. Retry on the
+    -- regular first tick without showing a transient startup error.
+    if name == "agents_snapshot" and not self.cache.unavailable and not self.cache.data
+      and tostring(err):find("block_id requires session_id", 1, true) then return end
+    say(self, tostring(err):gsub('^stream response "[^"]*" failed: ', ""):gsub(" %(status=%d+ code=[%w_]+%)$", ""), true)
+    return
   end
-  return result or true
+  return result
 end
 
-local function send(self, args)
-  local field, changed = editor(self)
-  if changed then return say(self, "Question changed. Clear your draft and review.", true) end
-  args.text = field.text
-  if not args.text:find("%S") then return end
-  local r = invoke(self, "agents_user_send", args)
-  if r then
-    field.text = ""
-    say(self, r.status == "delivered" and "Sent" or "Saved. " .. r.status:gsub("^saved%. ", ""))
-    self.cache.seen = nil
-  end
+local function reading(self)
+  return self.cache.wide or self.state.open
 end
 
-local function step(items, selected, by)
-  for i, item in ipairs(items) do
-    if item.key == selected then return items[math.max(1, math.min(#items, i + by))].key end
+-- A waiting thread also appears on its agent. Both editors address the same
+-- question. A plain message and a reply never share an editor by accident.
+local function destination(r)
+  if not r then return end
+  if r.pending then return r.pending.key, r.pending.answer.id end
+  if r.thread then
+    if r.answer then return r.key, r.answer.id end
+    return
   end
-  return items[1] and items[1].key
+  return r.agent_key, r.hint
 end
 
-local function tap(self, ev)
-  if ev.kind ~= "press" or ev.button ~= "left" then return end
-  for _, h in ipairs(self.cache.hits or {}) do
-    if ev.x >= h.x and ev.x < h.x + h.w and ev.y >= h.y and ev.y < h.y + (h.h or 1) then return h.run() end
-  end
+local function locked(self, r)
+  return self.cache.unavailable or r.machine.stale or r.machine.readonly
 end
 
-local function paste(self, ev) editor(self):insert(flat(ev.text)) end
-
--- Inbox -------------------------------------------------------------------
-
-local Inbox = rex.block_type{
-  name = "thehumanworks.agents.inbox", title = "Agent Inbox",
-  description = "What agents ask you and each other.",
-}
-
--- Conversations, the ones waiting for you first, then the newest.
-local function threads(messages, mine)
-  local by, out = {}, {}
-  for _, m in ipairs(messages) do
-    local t = by[m.thread]
-    if t == nil then
-      t = { key = m.thread, messages = {} }
-      by[m.thread], out[#out + 1] = t, t
-    end
-    t.messages[#t.messages + 1] = m
-    t.last = m
-    if m.to == USER then
-      t.user, t.answer = true, m
-      if not m.read then t.waiting = true end
-    elseif m.from == USER then
-      t.user = true
-    end
-  end
-  if mine then
-    local only = {}
-    for _, t in ipairs(out) do if t.user then only[#only + 1] = t end end
-    out = only
-  end
-  for i, t in ipairs(out) do t.order = i end
-  table.sort(out, function(a, b)
-    if a.waiting ~= b.waiting then return a.waiting == true end
-    if a.last.sent ~= b.last.sent then return a.last.sent > b.last.sent end
-    return a.order > b.order
-  end)
-  return out
+local function editor(r)
+  local key, question = destination(r)
+  if key then return drafts.get(key, question) end
 end
 
-local function refresh_inbox(self)
-  local stat = rex.fs.stat(file)
-  local seen = stat and (tostring(stat.mtime) .. "/" .. tostring(stat.size)) or "none"
-  if seen ~= self.cache.seen then
-    local data = stat and rex.json.decode(rex.fs.read(file) or "") or nil
-    if stat == nil or data ~= nil then
-      self.cache.messages, self.cache.seen = data and data.messages or {}, seen
-    end
+local function select_row(self, index, open)
+  local c = self.cache
+  local r = c.rows[math.max(1, math.min(#c.rows, index))]
+  if not r or self.state.selected ~= r.key then
+    c.scroll, c.armed = 0, nil
+    if not r then self.state.open = false end
   end
-  local all = threads(self.cache.messages or {}, false)
-  local waiting = 0
-  for _, t in ipairs(all) do if t.waiting then waiting = waiting + 1 end end
-  self.cache.waiting = waiting
-  self.cache.threads = self.state.mine and threads(self.cache.messages or {}, true) or all
-  -- Keep the selected thread when the order changes.
-  local found = false
-  for _, t in ipairs(self.cache.threads) do found = found or t.key == self.state.thread end
-  if not found then
-    self.state.thread, self.state.open = self.cache.threads[1] and self.cache.threads[1].key, false
-  end
-  local title = waiting > 0 and "Inbox (" .. waiting .. ")" or "Inbox"
-  if title ~= self.cache.title then self.cache.title = title; self:set_title(title) end
-end
-
-local function current(self)
-  for _, t in ipairs(self.cache.threads) do if t.key == self.state.thread then return t end end
-end
-
-function Inbox:create()
-  refresh_inbox(self)
-  self:every(1, refresh_inbox)
-end
-
-local reply, done
-
-local function open_thread(self, t)
-  self.state.thread, self.state.open, self.cache.up = t.key, true, 0
-end
-
-local function draw_thread(self, f, top, t)
-  local body, foot = f:cut_bottom(t.user and 3 or 1)
-  local lines = {}
-  for _, m in ipairs(t.messages) do
-    lines[#lines + 1] = { m.from == USER and S.you or S.agent, who(m, "from"), S.dim, " → " .. who(m, "to") .. "  " .. os.date("%H:%M", m.sent) }
-    for _, l in ipairs(rex.text.wrap(m.text, math.max(10, body.width - 2))) do lines[#lines + 1] = { S.plain, l } end
-    lines[#lines + 1] = {}
-  end
-  -- Counted up from the newest line.
-  self.cache.up = math.max(0, math.min(self.cache.up or 0, #lines - body.height))
-  local first = math.max(0, #lines - body.height - self.cache.up)
-  for y = 1, math.min(body.height, #lines) do
-    local l = lines[first + y]
-    if l and l[1] then body:print(2, y, unpack(l)) end
-  end
-  if t.user then compose(self, foot, t.answer and "Type your answer to " .. who(t.answer, "from") or "No answer yet") end
-  local y = foot.height
-  if said(self, foot, y) then return end
-  local x = 1
-  local ftop = top + body.height
-  if not self.cache.wide then x = button(self, foot, x, y, ftop, "‹ Back", function() self.state.open = false end) end
-  if t.answer then x = button(self, foot, x, y, ftop, "Send", function() reply(self) end) end
-  if t.waiting then x = button(self, foot, x, y, ftop, "Mark done", function() done(self) end) end
-  if t.last.from ~= USER then
-    x = button(self, foot, x, y, ftop, "Go to pane", function() invoke(self, "agents_user_go", { block_id = t.last.from }) end)
+  c.current, self.state.selected, c.editing = r, r and r.key, nil
+  if open and r then
+    self.state.open = true
+    if c.visible then model.seen(r) end
   end
 end
 
-local function draw_threads(self, f, top)
-  local list, foot = f:cut_bottom(1)
-  if #self.cache.threads == 0 then
-    list:print(2, 2, S.dim, self.state.mine and "Nothing addressed to you." or "No messages yet.")
-  end
-  rows(self, list, top, self.cache.threads, self.state.thread, function(t)
-    local m = t.last
-    return {
-      mark = t.waiting and "◆" or " ", style = S.you, text = who(m, "from") .. " → " .. who(m, "to"),
-      right_style = t.waiting and S.you or S.dim,
-    }, (t.waiting and "answer · " or "") .. ago(m.sent), m.text
-  end, function(t) open_thread(self, t) end)
-  if self.cache.wide or not said(self, foot, 1) then
-    button(self, foot, 1, 1, top + list.height, self.state.mine and "Show all" or "Only mine",
-      function() self.state.mine = not self.state.mine; refresh_inbox(self) end)
-    foot:print_right(1, S.dim, "tab ")
-  end
-end
-
-function Inbox:draw(f)
-  self.cache.hits = {}
-  self.cache.wide = f.width >= 90
-  f:fill(S.plain)
-  local head, body = f:cut_top(2)
-  local n = self.cache.waiting
-  header(self, head, "Agent Inbox", n == 0 and "nothing waiting for you" or n .. " waiting for you")
-  local t = current(self)
-  if self.cache.wide then
-    local left, right = body:cut_left(math.floor(body.width * .38))
-    draw_threads(self, left, 2)
-    local bar, rest = right:cut_left(2)
-    for y = 1, bar.height do bar:print(1, y, S.dim, "│") end
-    self.cache.shift = left.width + 2
-    local from = #self.cache.hits + 1
-    if t then draw_thread(self, rest, 2, t) else rest:print(2, 2, S.dim, "Choose a conversation.") end
-    for i = from, #self.cache.hits do self.cache.hits[i].x = self.cache.hits[i].x + self.cache.shift end
-  elseif self.state.open and t then
-    draw_thread(self, body, 2, t)
-  else
-    draw_threads(self, body, 2)
-  end
-end
-
-function reply(self)
-  local t = current(self)
-  if t and t.answer then
-    send(self, { reply_to = t.answer.id })
-    self.cache.up = 0
-    refresh_inbox(self)
-  end
-end
-
-function done(self)
-  local t = current(self)
-  if t and t.waiting and invoke(self, "agents_user_done", { thread = t.key, expected = t.answer.id }) then
-    say(self, "Marked done")
-    self.cache.seen = nil
-    refresh_inbox(self)
-  end
-end
-
-function Inbox:key(ev)
-  local t = current(self)
-  local reading = t and (self.state.open or self.cache.wide)
-  if ev.key == "tab" then
-    self.state.mine = not self.state.mine
-    refresh_inbox(self)
-  elseif ev.key == "esc" then
-    self.state.open = false
-  elseif ev.key == "pgup" or ev.key == "pageup" or ev.key == "page_up" then
-    self.cache.up = (self.cache.up or 0) + 8
-  elseif ev.key == "pgdown" or ev.key == "pagedown" or ev.key == "page_down" then
-    self.cache.up = (self.cache.up or 0) - 8
-  elseif ev.key == "up" or ev.key == "down" then
-    local by = ev.key == "up" and -1 or 1
-    if reading and not self.cache.wide then
-      self.cache.up = (self.cache.up or 0) - by
-    else
-      local key = step(self.cache.threads, self.state.thread, by)
-      if key ~= self.state.thread then
-        self.cache.up = 0
-        self.state.thread = key
+-- Rex may reorder the list while a keypress is in flight. Never let the
+-- replacement row's existing draft take the place of one being edited.
+local function apply(self, polling)
+  local c = self.cache
+  if not c.data then return end
+  c.rows = model.filter(c.data[c.mode], self.state.view, c.search.text)
+  local editing = polling and (c.editing or destination(c.current))
+  if not drafts.has(editing) then editing = nil end
+  for i, r in ipairs(c.rows) do
+    if r.key == self.state.selected then
+      if editing and c.mode == "list" and destination(r) ~= editing then
+        -- A second question arrived. Keep showing the original thread (or
+        -- the original plain message) until this draft has been dealt with.
+        r.pending = nil
+        for _, t in ipairs(c.data.inbox) do
+          if t.key == editing and t.waiting and t.agent_key == r.key then
+            r.pending, r.preview = t, t.preview
+          end
+        end
       end
+      if not editing or destination(r) == editing then return select_row(self, i) end
+      break
     end
-  elseif ev.key == "enter" then
-    if reading then reply(self) elseif t then open_thread(self, t) end
-  elseif ev.key == "ctrl+d" then
-    done(self)
-  elseif reading and t.answer then
-    editor(self):key(ev)
   end
-end
-
-function Inbox.on.mouse(self, ev)
-  if ev.kind == "wheel" then
-    if self.state.open or self.cache.wide then
-      self.cache.up = (self.cache.up or 0) - ev.dy
-    else
-      self.state.thread = step(self.cache.threads, self.state.thread, ev.dy > 0 and 1 or -1)
-    end
+  if editing then
+    if not c.editing then say(self, "Recipient changed. Draft kept. Select a row.", true) end
+    c.current, c.armed, c.editing, self.state.open = nil, nil, editing, false
     return
   end
-  tap(self, ev)
+  self.state.open = false
+  select_row(self, 1)
 end
 
-function Inbox.on.paste(self, ev)
-  local t = current(self)
-  if t and t.answer and (self.state.open or self.cache.wide) then paste(self, ev) end
+local function same_prompt(c)
+  local a = c.current and c.current.agent
+  local p = a and a.choice
+  return p and c.armed and p.block_id == c.armed.block_id and p.pid == c.armed.pid
+    and p.text == c.armed.text and p.updated_at == c.armed.updated_at
 end
 
--- Agents ------------------------------------------------------------------
+local function refresh(self, force)
+  local c = self.cache
+  if c.refreshing then return end
+  c.refreshing = true
+  local row = c.current
+  local t = row and (row.pending or row)
+  local thread = reading(self) and t and not t.machine.host and t.thread or ""
+  local snapshot = invoke(self, "agents_snapshot", { thread = thread, force = force or false })
+  c.refreshing = false
+  if not snapshot then c.unavailable = true; return end
+  c.visible, c.unavailable = snapshot.visible, false
+  c.data = model.build(snapshot)
+  apply(self, true)
+  if c.armed and not same_prompt(c) then
+    c.armed = nil
+    say(self, "Prompt changed. Nothing sent.", true)
+  end
+  local n = c.mode == "list" and c.data.need or c.data.waiting
+  local title = (c.mode == "list" and "Agents" or "Inbox") .. (n > 0 and " (" .. n .. ")" or "")
+  if c.title ~= title then c.title = title; self:set_title(title) end
+end
 
-local List = rex.block_type{
-  name = "thehumanworks.agents.list", title = "Agents",
-  description = "Every agent in this Rex server and what it is doing.",
+local function create(self, mode)
+  local c = self.cache
+  c.mode, c.search, c.rows, c.scroll = mode, rex.tui.field{ text = "" }, {}, 0
+  self.state.view = mode == "inbox" and self.state.view or 1
+  refresh(self)
+  self:every(1, function(b) refresh(b) end)
+end
+
+function Inbox:create() create(self, "inbox") end
+function List:create() create(self, "list") end
+
+local function index_of(rows, key)
+  for i, r in ipairs(rows) do if r.key == key then return i end end
+end
+
+local function next_key(self)
+  local c = self.cache
+  local at = index_of(c.rows, self.state.selected) or 1
+  for i = 1, #c.rows - 1 do
+    local r = c.rows[(at + i - 1) % #c.rows + 1]
+    if r.need and not locked(self, r) then return r.key end
+  end
+end
+
+local function advance(self, next_id)
+  local c = self.cache
+  c.scroll, c.armed = 0, nil
+  refresh(self, true)
+  local i = next_id and index_of(c.rows, next_id)
+  if i and c.rows[i].need then select_row(self, i, true)
+  elseif not c.wide then self.state.open = false end
+end
+
+local function act(self, r, op, payload)
+  if locked(self, r) then
+    say(self, "Read only. Check the connection or server settings.", true)
+    return
+  end
+  return invoke(self, "agents_user", { host = r.machine.host, op = op, payload = rex.json.encode(payload) })
+end
+
+local function go(self, r)
+  if not r.agent then return say(self, "Agent has gone", true) end
+  if act(self, r, "go", { block_id = r.agent.block_id }) then model.seen(r) end
+end
+
+local function send(self, r)
+  local field, changed = editor(r)
+  if not field or not field.text:find("%S") then
+    if not r.thread then go(self, r) end
+    return
+  end
+  if changed then return say(self, "Question changed. Clear the old draft before answering.", true) end
+  local t = r.pending or r
+  local args = { text = field.text }
+  if t.answer then args.reply_to = t.answer.id
+  else args.to, args.pid, args.question_id = r.agent.block_id, r.agent.pid, r.hint end
+  local next_id, key = next_key(self), destination(r)
+  local result = act(self, r, "send", args)
+  if not result then return end
+  drafts.clear(key)
+  if r.hint then model.dismiss(r) end
+  say(self, result.status == "delivered" and "Sent" or result.status)
+  if r.need then advance(self, next_id) else refresh(self, true) end
+end
+
+local function done(self, r)
+  local _, changed = editor(r)
+  if changed then return say(self, "Question changed. Clear the old draft before marking done.", true) end
+  local t, next_id = r.pending or r, next_key(self)
+  if t.waiting then
+    if not act(self, r, "done", { thread = t.thread, expected = t.answer.id }) then return end
+  elseif r.hint then
+    model.dismiss(r)
+  else return end
+  say(self, r.hint and "Suggestion dismissed" or "Marked done")
+  advance(self, next_id)
+end
+
+local function choose(self, n)
+  local c = self.cache
+  if not same_prompt(c) then return say(self, "Prompt changed. Nothing sent.", true) end
+  if not c.read_all then return say(self, "Read the rest with ↓ first.", true) end
+  local r, choice, next_id = c.current, c.armed, next_key(self)
+  if not choice.options[n] then return end
+  c.armed = nil
+  if act(self, r, "choose", { block_id = r.agent.block_id, choice = choice, n = n }) then
+    say(self, "Choice sent")
+    advance(self, next_id)
+  end
+end
+
+local function move(self, by)
+  local c = self.cache
+  local i = index_of(c.rows, self.state.selected) or 0
+  select_row(self, i + by)
+  if c.visible and c.wide and c.current then model.seen(c.current) end
+end
+
+local function action(self, name, arg)
+  local c, s = self.cache, self.state
+  local r = c.current
+  if name == "back" then
+    if c.armed then c.armed, c.scroll = nil, 0
+    elseif s.open and not c.wide and not c.finding then s.open = false
+    elseif c.finding or c.search.text ~= "" then
+      c.finding, c.search = false, rex.tui.field{ text = "" }
+      apply(self)
+    else s.open = false end
+  elseif name == "scroll" then
+    -- Threads start at the newest line. Agent details start at the top.
+    c.scroll = math.max(0, c.scroll + (r and r.thread and -arg or arg))
+  elseif c.armed then
+    if name == "number" then choose(self, arg) end
+  elseif name == "pick" then
+    local i = index_of(c.rows, arg)
+    if i then c.finding = false; select_row(self, i, true) end
+  elseif name == "filter" then
+    c.finding = not c.finding
+    if c.finding then s.open = false end
+  elseif name == "compact" then s.compact = not s.compact
+  elseif name == "view" and c.mode == "inbox" then
+    s.view, s.open = s.view % #model.views + 1, false
+    apply(self)
+  elseif name == "refresh" then refresh(self, true)
+  elseif r then
+    if name == "skip" then
+      local i = index_of(c.rows, next_key(self))
+      if i then select_row(self, i, true) else say(self, "No other requests") end
+    elseif locked(self, r) then return say(self, "Read only. Check the connection or server settings.", true)
+    elseif name == "clear" then
+      local key = destination(r)
+      if key then drafts.clear(key) end
+    elseif name == "send" then send(self, r)
+    elseif name == "done" then done(self, r)
+    elseif name == "go" then go(self, r)
+    elseif name == "choose" and r.agent and r.agent.choice and not r.thread then
+      c.armed, c.scroll, c.read_to, c.read_all = r.agent.choice, 0, 0, false
+      s.open = true
+    end
+  end
+end
+
+local shortcuts = {
+  ["ctrl+f"] = "filter", ["ctrl+k"] = "compact", ["ctrl+n"] = "skip", ["ctrl+d"] = "done",
+  ["ctrl+g"] = "go", ["ctrl+p"] = "choose", ["ctrl+u"] = "clear", ["ctrl+r"] = "refresh",
+  tab = "view", esc = "back",
 }
 
-local ORDER = { blocked = 1, working = 2 }
-
-local function refresh_list(self)
-  self.cache.changes, self.cache.at = changes, rex.time.monotonic()
-  local list, err = rex.invoke("agents_list", { full = true })
-  if err ~= nil then
-    -- The first call can come before the pane is in a session, so try again.
-    self.cache.changes, self.cache.failed = nil, (self.cache.failed or 0) + 1
-    if self.cache.failed > 3 then self.cache.err = tostring(err) end
+local function key(self, ev)
+  local c, k = self.cache, ev.key
+  if k == "esc" then return action(self, "back") end
+  if c.finding then
+    if k == "enter" or k == "ctrl+f" then c.finding = false; return end
+    if k == "up" or k == "down" then c.finding = false; return move(self, k == "up" and -1 or 1) end
+    c.search:key(ev)
+    return apply(self)
+  end
+  if k == "up" or k == "down" then
+    local by = k == "up" and -1 or 1
+    if c.armed or reading(self) and not c.wide then return action(self, "scroll", by) end
+    return move(self, by)
+  elseif k == "pgup" or k == "pageup" or k == "page_up" then return action(self, "scroll", -8)
+  elseif k == "pgdown" or k == "pagedown" or k == "page_down" then return action(self, "scroll", 8)
+  elseif c.armed then
+    if tonumber(k) then choose(self, tonumber(k)) end
     return
-  end
-  self.cache.err, self.cache.failed = nil, 0
-  local need = 0
-  for i, a in ipairs(list or {}) do
-    a.key, a.order = a.block_id, i
-    if a.state == "blocked" then need = need + 1 end
-  end
-  table.sort(list, function(a, b)
-    local x, y = ORDER[a.state] or 3, ORDER[b.state] or 3
-    if x ~= y then return x < y end
-    return a.order < b.order
-  end)
-  self.cache.agents = list
-  local found = false
-  for _, a in ipairs(list) do found = found or a.key == self.state.agent end
-  if not found then
-    self.state.agent = list[1] and list[1].key
-  end
-  local title = need > 0 and "Agents (" .. need .. ")" or "Agents"
-  if title ~= self.cache.title then self.cache.title = title; self:set_title(title) end
-end
-
-function List:create()
-  self.cache.agents = {}
-  self:every(1, function(b)
-    if b.cache.changes ~= changes or rex.time.monotonic() - (b.cache.at or 0) > 30 then refresh_list(b) end
-  end)
-end
-
-local function chosen(self)
-  for _, a in ipairs(self.cache.agents) do if a.key == self.state.agent then return a end end
-end
-
-local function go(self)
-  local a = chosen(self)
-  if a then invoke(self, "agents_user_go", { block_id = a.block_id }) end
-end
-
-local function message(self)
-  local a = chosen(self)
-  if a then send(self, { to = a.block_id }) end
-end
-
-function List:draw(f)
-  self.cache.hits = {}
-  f:fill(S.plain)
-  local head, rest = f:cut_top(2)
-  local list, foot = rest:cut_bottom(3)
-  header(self, head, "Agents", self.cache.failed == 0 and #self.cache.agents .. " running" or "")
-  if self.cache.err then
-    list:print(2, 2, S.bad, cut(self.cache.err, list.width - 2))
-  elseif #self.cache.agents == 0 then
-    list:print(2, 2, S.dim, self.cache.failed ~= 0 and "Looking for agents…" or "No agents are running in Rex.")
-  end
-  rows(self, list, 2, self.cache.agents, self.state.agent, function(a)
-    local s = STATE[a.state] or STATE.idle
-    local wait = a.waiting > 0 and a.waiting .. (a.waiting == 1 and " message waiting. " or " messages waiting. ") or ""
-    local below = wait .. (a.doing or "")
-    return { mark = s[1], style = s[2], text = a.app .. " · " .. a.session, right_style = s[2] },
-      STATE_TEXT[a.state] or a.state, below ~= "" and below or "pane " .. a.id
-  end, function(a)
-    self.state.agent = a.key
-  end)
-  local a = chosen(self)
-  compose(self, foot, a and "Message " .. a.app .. " · " .. a.session or "Choose an agent to message it")
-  if said(self, foot, 3) or not a then return end
-  local x = button(self, foot, 1, 3, 2 + list.height, "Go to pane", function() go(self) end)
-  button(self, foot, x, 3, 2 + list.height, "Send", function() message(self) end)
-end
-
-function List:key(ev)
-  if ev.key == "up" or ev.key == "down" then
-    local key = step(self.cache.agents, self.state.agent, ev.key == "up" and -1 or 1)
-    self.state.agent = key
-  elseif ev.key == "enter" then
-    if editor(self).text:find("%S") then message(self) else go(self) end
-  elseif ev.key == "esc" and self.state.agent then
-    drafts.clear("a:" .. self.state.agent)
-  elseif chosen(self) then
-    editor(self):key(ev)
+  elseif shortcuts[k] then return action(self, shortcuts[k]) end
+  local r = c.current
+  if not r then return end
+  local field = editor(r)
+  if k == "right" and not reading(self) then
+    select_row(self, index_of(c.rows, r.key), true)
+  elseif k == "left" and not c.wide and self.state.open and (not field or field.text == "") then
+    action(self, "back")
+  elseif k == "enter" then
+    if reading(self) then action(self, "send")
+    elseif c.mode == "list" and field.text == "" and not locked(self, r) then go(self, r)
+    else select_row(self, index_of(c.rows, r.key), true) end
+  elseif (reading(self) or c.mode == "list") and not locked(self, r) then
+    if field then self.state.open = true; field:key(ev) end
   end
 end
 
-function List.on.mouse(self, ev)
+local function paste(self, ev)
+  local c = self.cache
+  if c.armed then return end
+  local text = ev.text:gsub("%s+", " ")
+  if c.finding then c.search:insert(text); return apply(self) end
+  if c.current and not locked(self, c.current) and (reading(self) or c.mode == "list") then
+    local field = editor(c.current)
+    if field then self.state.open = true; field:insert(text) end
+  end
+end
+
+local function mouse(self, ev)
+  local c = self.cache
   if ev.kind == "wheel" then
-    self.state.agent = step(self.cache.agents, self.state.agent, ev.dy > 0 and 1 or -1)
-    return
+    if c.armed or reading(self) and (not c.wide or ev.x and ev.x > c.split) then
+      return action(self, "scroll", ev.dy)
+    end
+    return move(self, ev.dy > 0 and 1 or -1)
   end
-  tap(self, ev)
+  if ev.kind ~= "press" or ev.button ~= "left" then return end
+  for _, hit in ipairs(c.hits or {}) do
+    if ev.x >= hit.x and ev.x < hit.x + hit.w and ev.y >= hit.y and ev.y < hit.y + hit.h then
+      if hit.key == self.state.selected then action(self, hit.name, hit.arg) end
+      return
+    end
+  end
 end
 
-function List.on.paste(self, ev) if chosen(self) then paste(self, ev) end end
+local function draw(self, f)
+  local field, changed = editor(self.cache.current)
+  screen.draw(self, f, field, changed)
+end
+
+for _, block in ipairs{ Inbox, List } do
+  block.draw, block.key, block.on.mouse, block.on.paste = draw, key, mouse, paste
+end

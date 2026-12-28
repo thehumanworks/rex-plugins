@@ -8,6 +8,7 @@ description: Find and message other coding agents (Claude, Codex and others) run
 
 ```sh
 rex do agents_list --json                          # who is here; "you" marks your own pane
+rex do agents_task text='Review refunds'           # short description for the agent list
 rex do agents_send to=codex text='...'             # to: an ID, a pane label, or an app name
 rex do agents_send reply_to=MESSAGE_ID text='...'  # answer a message
 rex do agents_send to=user text='...'              # ask the user, in their inbox
@@ -22,6 +23,9 @@ rex do agents_send --args - <<'JSON'
 JSON
 ```
 
+- For a substantial task, set a short description with `agents_task` so the
+  user and other agents can distinguish your pane. Update it when the task
+  changes. Use `text=''` to clear it. Do not include private details.
 - Messages go both ways, and either agent can start. An answer reaches you as a
   new prompt once you are idle. After sending, carry on or end your turn. Don't
   sleep or poll.

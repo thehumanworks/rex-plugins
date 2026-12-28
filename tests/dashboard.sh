@@ -1,0 +1,159 @@
+#!/bin/sh
+# Exercise the real blocks, input handlers and message store on an isolated Rex.
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+dir=$(mktemp -d /tmp/rex-dashboard.XXXXXXXX)
+cleanup() {
+  if [ -n "${server:-}" ]; then
+    kill "$server" 2>/dev/null || :
+    wait "$server" || :
+  fi
+  rm -r "$dir"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+unset REX_BLOCK REX_CLIENT REX_SESSION
+export HOME="$dir" XDG_CONFIG_HOME="$dir/config" XDG_STATE_HOME="$dir/state"
+export REX_CONFIG="$dir/init.lua" REX_SERVER="unix://$dir/sock"
+cp plugins/agents.lua lib/agents_*.lua "$dir/"
+echo 'require("agents").setup{notify=false,transcripts=false}' > "$REX_CONFIG"
+rex server run --listen "$REX_SERVER" --state-dir "$dir/server" --restore=false \
+  --config "$REX_CONFIG" > "$dir/log" 2>&1 &
+server=$!
+
+test_rex() {
+  rex -S "$REX_SERVER" --autostart=false "$@"
+}
+action() {
+  block=$1
+  shift
+  test_rex 'do' -s dashboard -b "$block" --json "$@"
+}
+wait_for_text() {
+  limit=$(( $(date +%s) + 8 ))
+  while [ "$(date +%s)" -lt "$limit" ]; do
+    test_rex capture -s dashboard -b "$1" --trim > "$dir/screen"
+    if grep -Fq "$2" "$dir/screen"; then return; fi
+    sleep 0.1
+  done
+  echo "Missing '$2' in $1" >&2
+  cat "$dir/screen" >&2
+  tail -n 20 "$dir/log" >&2
+  exit 1
+}
+refuse() {
+  reason=$1
+  shift
+  if action "$@" > "$dir/reply" 2>&1 || ! grep -Fq "$reason" "$dir/reply"; then
+    echo "Expected refusal: $reason" >&2
+    cat "$dir/reply" >&2
+    exit 1
+  fi
+}
+check_messages() {
+  action "$inbox" -e "local ms = rex.json.decode(rex.fs.read(os.getenv('XDG_STATE_HOME') .. '/rex-agents/messages.json')).messages
+$1"
+}
+limit=$(( $(date +%s) + 8 ))
+until test_rex block types --json 2>/dev/null | grep -q 'thehumanworks.agents.inbox'; do
+  if [ "$(date +%s)" -ge "$limit" ]; then cat "$dir/log" >&2; exit 1; fi
+  sleep 0.1
+done
+
+# The terminal reports an idle agent and echoes received messages, without
+# starting an actual agent or querying an external model.
+agent=$(test_rex new --json -c "$dir" --shell=none dashboard -- sh -c \
+  'printf "\033]7501;state=idle:app=codex:msg=VGVzdA==\007"; cat' |
+  sed -n 's/.*"\(block:[^"]*\)".*/\1/p')
+test -n "$agent"
+list=$(action "$agent" agents_open_list | tr -d '"')
+test_rex block call -s dashboard -b "$list" resize '{"columns":120,"rows":30}' >/dev/null
+wait_for_text "$list" codex
+action "$agent" agents_send to=user 'text=Ship beta?' >/dev/null
+inbox=$(action "$agent" agents_open_inbox | tr -d '"')
+test_rex block call -s dashboard -b "$inbox" resize '{"columns":120,"rows":30}' >/dev/null
+wait_for_text "$inbox" 'Ship beta?'
+refuse 'only the user' "$agent" agents_user op=send "payload={\"to\":\"$agent\",\"text\":\"forged\"}"
+test_rex send -s dashboard -b "$inbox" 'Wait for QA'
+wait_for_text "$inbox" 'Wait for QA'
+test_rex send-key -s dashboard -b "$inbox" enter
+wait_for_text "$agent" 'Wait for QA'
+reply=$(check_messages '
+  assert(#ms == 2 and ms[1].read and ms[2].read)
+  assert(ms[2].from == "user" and ms[2].to == ms[1].from and ms[2].thread == ms[1].id)
+  assert(ms[2].text == "Wait for QA")
+  return ms[2].id' | tr -d '"')
+
+# A new question arrives in the same thread while the user is composing.
+action "$agent" agents_send reply_to="$reply" 'text=Publish notes?' >/dev/null
+wait_for_text "$inbox" 'Publish notes?'
+test_rex send -s dashboard -b "$inbox" 'Notes only'
+wait_for_text "$inbox" 'Notes only'
+action "$agent" agents_send reply_to="$reply" 'text=Ship stable?' >/dev/null
+wait_for_text "$inbox" 'Ship stable?'
+test_rex send-key -s dashboard -b "$inbox" enter
+wait_for_text "$inbox" 'changed'
+old=$(check_messages 'return ms[3].id' | tr -d '"')
+refuse 'question changed' "$inbox" agents_user op=send "payload={\"reply_to\":\"$old\",\"text\":\"stale\"}"
+check_messages 'assert(#ms == 4 and not ms[3].read and not ms[4].read)' >/dev/null
+
+# On a phone-sized screen, skip to another request from the same agent,
+# then mark it done. The original thread's draft must come back intact.
+test_rex send-key -s dashboard -b "$inbox" ctrl+u esc
+test_rex block call -s dashboard -b "$inbox" resize '{"columns":40,"rows":24}' >/dev/null
+test_rex send-key -s dashboard -b "$inbox" tab
+wait_for_text "$inbox" 'Needs you'
+test_rex send-key -s dashboard -b "$inbox" enter
+wait_for_text "$inbox" 'Ship stable?'
+test_rex send -s dashboard -b "$inbox" 'Hold stable'
+wait_for_text "$inbox" 'Hold stable'
+action "$agent" agents_send to=user 'text=Update docs?' >/dev/null
+test_rex send-key -s dashboard -b "$inbox" ctrl+r
+wait_for_text "$inbox" '2 need'
+test_rex send-key -s dashboard -b "$inbox" ctrl+n
+wait_for_text "$inbox" 'Update docs?'
+if grep -Fq 'Hold stable' "$dir/screen"; then echo 'Draft moved to another request' >&2; exit 1; fi
+test_rex send-key -s dashboard -b "$inbox" ctrl+d
+wait_for_text "$inbox" 'Hold stable'
+check_messages 'assert(#ms == 5 and not ms[4].read and ms[5].read)' >/dev/null
+
+# Filter to a second, synthetic agent. A supported permission choice must
+# send just the selected digit to its terminal after the user arms the prompt.
+test_rex new --shell=none -c "$dir" chooser -- sh -c '
+  stty -icanon -echo min 1
+  printf "\033]7501;state=blocked:kind=permission:app=claude-code\007"
+  printf "%s\n" "───────────────────────────────" " Bash command" "  make test" "" \
+    " Do you want to proceed?" " ❯ 1. Yes" "   2. No" "" " tab to amend · esc to cancel"
+  dd bs=1 count=1 of="$1" 2>/dev/null
+  sleep 60' sh "$dir/choice" >/dev/null
+wait_for_text "$list" claude
+# The list shares the pending question's editor. Wheel navigation must
+# change its recipient and draft together, then restore the original pair.
+wheel() {
+  test_rex api call -s dashboard block.event \
+    "{\"block_id\":\"$list\",\"event\":{\"type\":\"wheel\",\"payload\":{\"delta_y\":$1,\"x\":1,\"y\":4}}}" >/dev/null
+}
+wait_for_text "$list" 'Hold stable'
+wheel 1
+wait_for_text "$list" 'Choose to review'
+if grep -Fq 'Hold stable' "$dir/screen"; then echo 'Draft moved to another agent' >&2; exit 1; fi
+wheel -1
+wait_for_text "$list" 'Hold stable'
+
+test_rex send-key -s dashboard -b "$list" ctrl+f
+test_rex send -s dashboard -b "$list" claude
+test_rex send-key -s dashboard -b "$list" enter ctrl+p
+wait_for_text "$list" 'make test'
+test ! -s "$dir/choice"
+test_rex send-key -s dashboard -b "$list" 2
+limit=$(( $(date +%s) + 5 ))
+while [ ! -s "$dir/choice" ]; do
+  if [ "$(date +%s)" -ge "$limit" ]; then
+    test_rex capture -s dashboard -b "$list" --trim >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+test "$(cat "$dir/choice")" = 2
+echo "Isolated dashboard passed"

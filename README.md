@@ -8,7 +8,7 @@ Actions and shortcuts for [Rex](https://www.superlogical.com/rex/docs).
 | | **Edit Selected File**: open the file selected in the file browser in `$EDITOR` | <kbd>⌘E</kbd> |
 | `agents` | Coding agents in Rex panes find and message each other, and you, both ways | |
 | | **Open Inbox**: read what agents ask you and each other, and answer | <kbd>⇧⌘I</kbd> |
-| | **Open Agent List**: see every agent, go to its pane or message it | <kbd>⇧⌘A</kbd> |
+| | **Open Agent List**: review tasks, filter, jump to a pane or reply | <kbd>⇧⌘A</kbd> |
 
 ## Install
 
@@ -33,7 +33,9 @@ From a checkout:
 ./install.sh file_browser
 ```
 
-Add `--uninstall` before the name to remove a plugin.
+Use `agents` in place of `file_browser` for the dashboard. It requires Rex
+Server 1.1 with Lua block support. Add `--uninstall` before the name to
+remove a plugin.
 
 ## What it changes
 
@@ -58,6 +60,7 @@ The agents do the rest with these commands:
 | Command | What it does |
 | --- | --- |
 | `rex do agents_list` | Lists the agents in every session and what each is doing |
+| `rex do agents_task text='Review refund handling'` | Sets your pane’s short task description until the process exits or Rex reloads |
 | `rex do agents_send to=codex text='...'` | Starts a conversation. `to` is an ID, a pane label or an app name |
 | `rex do agents_send reply_to=ID text='...'` | Answers a message |
 | `rex do agents_send to=user text='...'` | Asks you, in your inbox |
@@ -73,26 +76,114 @@ The agents do the rest with these commands:
 - Agents must report their status to Rex, as Claude Code and Codex do.
 - Text you've typed but not sent in an idle agent's pane is submitted together
   with a message that arrives.
-- Messages are kept for 7 days in `~/.local/state/rex-agents`, readable only by
-  you. Any program running as you can send one, so treat the sender's name as
+- Messages are kept for 7 days in `~/.local/state/rex-agents`. Unanswered
+  messages to you stay until you respond or mark them done. Any program running as you can send one, so treat the sender's name as
   information, not proof.
-- It connects agents on one Rex server, not across machines.
+- Agent-to-agent messages stay on one Rex server. The dashboard can also connect to [other servers](#other-rex-servers).
 
 ### Your inbox and the agent list
 
 Open both from the command palette, on a computer or in Rex for iOS. They open
 as a split on a computer and as a tab on a phone, and update by themselves.
 
-- **Inbox** has every conversation. Those waiting for you are first, marked ◆,
-  and counted in the tab's title. Choose one, type and press Enter. Tab shows
-  only yours, and Ctrl+D marks one done without an answer. On a Mac, a question
-  also shows a notification.
-- **Agents** lists every agent and what it is doing. Type to message the chosen
-  one, or press Enter with nothing typed to go to its pane. To go to a pane in
-  another session, Remote Control must be on in the app's settings.
-- Everything works by tap as well.
-- Only these panes can send as you: an agent's own `rex do` is refused. This
-  stops mistakes, not a program that sets out to control your Rex.
+**Inbox** puts requests first. Tap the view name or press Tab to cycle through
+All, Needs you, Conversations (with you) and Agent activity (between agents).
+Needs you includes direct questions, blocked programs, errors and possible
+questions. A possible question is an inference from an idle agent’s last words.
+It has a separate count and you can dismiss it without marking any message read.
+
+**Agents** shows the project, branch, worktree, task, last response and background
+work where available. Select a row for details. A queued message is waiting
+for the agent. A diamond means the agent needs you. After five minutes with
+neither view in front, a short summary shows what finished, failed or got
+blocked while you were away. Select an unseen result to mark it reviewed.
+
+| Key | Action |
+| --- | --- |
+| ↑ or ↓ | Select a row or scroll an open detail on narrow screens |
+| → or tap a row | Open details on a narrow screen |
+| Enter | Send your draft, open an Inbox thread or jump to the selected agent with no draft |
+| Page Up or Page Down | Scroll details |
+| Ctrl+F | Find by project, branch, task, pane, machine or text. Enter keeps the filter |
+| Ctrl+K | Switch between one and two lines per row |
+| Ctrl+N | Skip to the next request, keeping your draft |
+| Ctrl+D | Mark the question done or dismiss a possible question |
+| Ctrl+G | Go to the pane. Enable Remote Control in Rex to switch sessions |
+| Ctrl+P | Review supported Claude Code choices |
+| Ctrl+U | Clear the current draft |
+| Ctrl+R | Refresh |
+| Esc | Cancel a choice, go back or clear a filter |
+
+Sending a reply or marking a question done advances to the next request.
+The same question in both views shares a draft. If a newer question arrives
+in that thread, review it and clear the old draft before answering.
+Drafts, dismissals and review markers live in memory until the plugin reloads.
+Rex can see the active tab in an attached app, even when another app covers it.
+
+For a supported Claude Code prompt, tap **Choose** or press Ctrl+P, read
+through the entire prompt, then tap or type a number. Rex checks the process,
+status timestamp and prompt again before sending a single key. These checks
+and the key press are separate operations. Answer unrecognized, truncated,
+multi-select and free-text choices in the original pane. Ordinary messages
+stay queued while the agent is blocked.
+
+### Context and notifications
+
+By default the panes read local Claude Code and Codex session files to show
+task and response excerpts. The readers use process metadata or an unambiguous
+Codex thread title and directory. Missing or ambiguous matches fall back to
+Rex status and reported tasks. Large transcripts use the beginning and end
+only. Git provides repository details. The plugin makes no model requests.
+
+On macOS and Linux (with `notify-send`), direct questions produce a grouped
+desktop notification. The plugin skips answered and visibly open threads
+and sends at most one banner per minute. To hide details, disable notifications
+or turn off transcript reading, add the relevant options **after** the
+installer’s `require("agents") -- rex-plugins` line in `init.lua` and run
+`rex config reload`. Keep all your options in one setup call.
+
+```lua
+require("agents").setup{
+  notify_text = false, -- omit sender and question from banners
+  -- notify = false,
+  -- transcripts = false,
+}
+```
+
+### Other Rex servers
+
+Install this version on both machines. On the dashboard machine, use host
+names that already work with `rex -S HOST`.
+
+```lua
+require("agents").setup{ remotes = { "studio", "builder" } }
+```
+
+On each destination, opt in to either `"read"` or `"control"` and reload
+the configuration on both sides. The default is off.
+
+```lua
+require("agents").setup{ bridge = "read" }
+```
+
+**Only enable the bridge on a trusted server.** Read access exposes messages,
+agent details and prompts to callers with Rex server access. Control also
+lets them send as you, mark done, select a supported choice and focus a pane.
+Local dashboard actions require a plugin pane. The bridge accepts requests
+outside a pane, so its access boundary is the Rex server itself. Remote focus
+requires one connected Rex app and Remote Control. Offline machines keep a
+read-only snapshot. Reads retry automatically. Remote writes never retry
+automatically after a lost response.
+
+If you uninstall the plugin, remove any setup call you added first.
+
+### Checks
+
+`nix flake check` runs the Lua regression tests. With Rex 1.1 installed,
+run `tests/dashboard.sh`, `tests/context.sh` and `tests/remote-live.sh` from
+the checkout. They start isolated servers using temporary state and synthetic
+agents. The Claude prompt layout checks adapt
+[rex-wip](https://github.com/asilachev/rex-wip) under its MIT licence.
 
 ## Enter still opens the Viewer
 
