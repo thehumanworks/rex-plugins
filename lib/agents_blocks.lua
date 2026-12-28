@@ -2,6 +2,7 @@
 -- The Agents and Inbox panes. agents.lua declares this file with rex.plugin,
 -- keeps the messages and does everything that changes something.
 
+local drafts = require("agents_drafts")
 local st = rex.tui.style
 local S = {
   plain = st{}, bold = st{ bold = true }, dim = st{ dim = true },
@@ -82,13 +83,22 @@ local function rows(self, f, top, items, selected, draw, pick)
   end
 end
 
+local function editor(self)
+  local key = self.state.agent and ("a:" .. self.state.agent) or ("t:" .. (self.state.thread or ""))
+  local id
+  for _, t in ipairs(self.cache.threads or {}) do
+    if t.key == self.state.thread and t.answer then id = t.answer.id end
+  end
+  return drafts.get(key, id)
+end
+
 -- The line to type on. Typing always goes here, so letters aren't shortcuts.
 local function compose(self, f, hint)
   f:print(1, 1, S.dim, ("─"):rep(f.width))
   f:print(1, 2, S.agent, "› ")
   local _, line = f:row(2):cut_left(2)
-  if self.cache.field.text == "" then line:print(1, 1, S.dim, cut(hint, line.width)) end
-  if self.cache.field.text ~= "" then line:field(self.cache.field) end
+  if editor(self).text == "" then line:print(1, 1, S.dim, cut(hint, line.width)) end
+  if editor(self).text ~= "" then line:field((editor(self))) end
 end
 
 local function header(self, f, title, note)
@@ -120,11 +130,13 @@ local function invoke(self, name, args)
 end
 
 local function send(self, args)
-  args.text = self.cache.field.text
+  local field, changed = editor(self)
+  if changed then return say(self, "Question changed. Clear your draft and review.", true) end
+  args.text = field.text
   if not args.text:find("%S") then return end
   local r = invoke(self, "agents_user_send", args)
   if r then
-    self.cache.field = rex.tui.field{ text = "" }
+    field.text = ""
     say(self, r.status == "delivered" and "Sent" or "Saved. " .. r.status:gsub("^saved%. ", ""))
     self.cache.seen = nil
   end
@@ -144,7 +156,7 @@ local function tap(self, ev)
   end
 end
 
-local function paste(self, ev) self.cache.field:insert(flat(ev.text)) end
+local function paste(self, ev) editor(self):insert(flat(ev.text)) end
 
 -- Inbox -------------------------------------------------------------------
 
@@ -199,12 +211,11 @@ local function refresh_inbox(self)
   for _, t in ipairs(all) do if t.waiting then waiting = waiting + 1 end end
   self.cache.waiting = waiting
   self.cache.threads = self.state.mine and threads(self.cache.messages or {}, true) or all
-  -- Something is always chosen. What was typed for another conversation goes.
+  -- Keep the selected thread when the order changes.
   local found = false
   for _, t in ipairs(self.cache.threads) do found = found or t.key == self.state.thread end
   if not found then
     self.state.thread, self.state.open = self.cache.threads[1] and self.cache.threads[1].key, false
-    self.cache.field = rex.tui.field{ text = "" }
   end
   local title = waiting > 0 and "Inbox (" .. waiting .. ")" or "Inbox"
   if title ~= self.cache.title then self.cache.title = title; self:set_title(title) end
@@ -215,7 +226,6 @@ local function current(self)
 end
 
 function Inbox:create()
-  self.cache.field = rex.tui.field{ text = "" }
   refresh_inbox(self)
   self:every(1, refresh_inbox)
 end
@@ -223,7 +233,6 @@ end
 local reply, done
 
 local function open_thread(self, t)
-  if t.key ~= self.state.thread then self.cache.field = rex.tui.field{ text = "" } end
   self.state.thread, self.state.open, self.cache.up = t.key, true, 0
 end
 
@@ -309,7 +318,7 @@ end
 
 function done(self)
   local t = current(self)
-  if t and t.waiting and invoke(self, "agents_user_done", { thread = t.key }) then
+  if t and t.waiting and invoke(self, "agents_user_done", { thread = t.key, expected = t.answer.id }) then
     say(self, "Marked done")
     self.cache.seen = nil
     refresh_inbox(self)
@@ -335,7 +344,7 @@ function Inbox:key(ev)
     else
       local key = step(self.cache.threads, self.state.thread, by)
       if key ~= self.state.thread then
-        self.cache.field, self.cache.up = rex.tui.field{ text = "" }, 0
+        self.cache.up = 0
         self.state.thread = key
       end
     end
@@ -344,7 +353,7 @@ function Inbox:key(ev)
   elseif ev.key == "ctrl+d" then
     done(self)
   elseif reading and t.answer then
-    self.cache.field:key(ev)
+    editor(self):key(ev)
   end
 end
 
@@ -399,14 +408,13 @@ local function refresh_list(self)
   for _, a in ipairs(list) do found = found or a.key == self.state.agent end
   if not found then
     self.state.agent = list[1] and list[1].key
-    self.cache.field = rex.tui.field{ text = "" }
   end
   local title = need > 0 and "Agents (" .. need .. ")" or "Agents"
   if title ~= self.cache.title then self.cache.title = title; self:set_title(title) end
 end
 
 function List:create()
-  self.cache.field, self.cache.agents = rex.tui.field{ text = "" }, {}
+  self.cache.agents = {}
   self:every(1, function(b)
     if b.cache.changes ~= changes or rex.time.monotonic() - (b.cache.at or 0) > 30 then refresh_list(b) end
   end)
@@ -444,7 +452,6 @@ function List:draw(f)
     return { mark = s[1], style = s[2], text = a.app .. " · " .. a.session, right_style = s[2] },
       STATE_TEXT[a.state] or a.state, below ~= "" and below or "pane " .. a.id
   end, function(a)
-    if a.key ~= self.state.agent then self.cache.field = rex.tui.field{ text = "" } end
     self.state.agent = a.key
   end)
   local a = chosen(self)
@@ -457,14 +464,13 @@ end
 function List:key(ev)
   if ev.key == "up" or ev.key == "down" then
     local key = step(self.cache.agents, self.state.agent, ev.key == "up" and -1 or 1)
-    if key ~= self.state.agent then self.cache.field = rex.tui.field{ text = "" } end
     self.state.agent = key
   elseif ev.key == "enter" then
-    if self.cache.field.text:find("%S") then message(self) else go(self) end
-  elseif ev.key == "esc" then
-    self.cache.field = rex.tui.field{ text = "" }
+    if editor(self).text:find("%S") then message(self) else go(self) end
+  elseif ev.key == "esc" and self.state.agent then
+    drafts.clear("a:" .. self.state.agent)
   elseif chosen(self) then
-    self.cache.field:key(ev)
+    editor(self):key(ev)
   end
 end
 

@@ -261,6 +261,17 @@ local function notify(title, text)
 end
 
 -- Saves a message from `me` and delivers it. `args` has text, and to or reply_to.
+local function check_latest(messages, thread, expected)
+  for i = #messages, 1, -1 do
+    local m = messages[i]
+    if m.thread == thread and m.to == USER then
+      if m.id == expected then return end
+      break
+    end
+  end
+  fail("This question changed. Review the latest message first.")
+end
+
 local function post(list, me, args)
   local text = clean(args.text)
   make_dir()
@@ -281,6 +292,7 @@ local function post(list, me, args)
   end
 
   local messages = load()
+  if me == THE_USER and previous then check_latest(messages, previous.thread, previous.id) end
   local turn, used = 1, {}
   for _, m in ipairs(messages) do
     used[m.id] = true
@@ -353,10 +365,11 @@ rex.action{
 rex.action{
   name = "agents_user_done", title = "Agents: Mark Conversation Done", category = "Agents",
   description = "Used by the Inbox pane: stop showing a conversation as waiting for the user.",
-  args = { thread = "string" },
+  args = { thread = "string", expected = "string" },
   run = function(ctx, args)
     from_user(ctx)
     local messages = load()
+    check_latest(messages, args.thread, args.expected)
     for _, m in ipairs(messages) do
       if m.thread == args.thread and m.to == USER then m.read = true end
     end
