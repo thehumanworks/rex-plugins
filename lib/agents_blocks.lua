@@ -39,6 +39,7 @@ local function destination(r)
   if not r then return end
   if r.pending then return r.pending.key, r.pending.answer.id end
   if r.thread then
+    if r.stored then return end
     if r.answer then return r.key, r.answer.id end
     return r.channel and r.key or nil
   end
@@ -115,7 +116,9 @@ local function refresh(self, force)
   local row = c.current
   local t = row and (row.pending or row)
   local thread = reading(self) and t and not t.machine.host and t.thread or ""
-  local snapshot = invoke(self, "agents_snapshot", { thread = thread, force = force or false })
+  local snapshot = invoke(self, "agents_snapshot", {
+    thread = thread, force = force or false, archived = c.mode == "inbox" and self.state.view == model.archive_view,
+  })
   c.refreshing = false
   if not snapshot then c.unavailable = true; return end
   c.visible, c.unavailable = snapshot.visible, false
@@ -197,7 +200,49 @@ local function send(self, r)
   if r.need then advance(self, next_id) else refresh(self, true) end
 end
 
+-- Returns how many moved. Each machine keeps its own messages.
+local function archive(self, rows, restore)
+  local machines, count = {}, 0
+  for _, r in ipairs(rows) do
+    local group = machines[r.machine]
+    if not group then
+      group = {}
+      machines[r.machine] = group
+    end
+    group[#group + 1] = { thread = r.thread, last = r.last.id }
+  end
+  for machine, threads in pairs(machines) do
+    local result = act(self, { machine = machine }, "archive", { threads = threads, restore = restore or false })
+    if not result then return end
+    count = count + result.count
+  end
+  return count
+end
+
+local function clear_inbox(self)
+  local rows = {}
+  for _, r in ipairs(self.cache.rows) do
+    if r.thread and r.last and not r.need and not r.archived and not locked(self, r) and not drafts.has(r.key) then
+      rows[#rows + 1] = r
+    end
+  end
+  if #rows == 0 then return say(self, "Nothing to clear") end
+  local count = archive(self, rows)
+  if not count then return end
+  say(self, "Archived " .. count .. (count == 1 and " conversation" or " conversations"))
+  refresh(self, true)
+end
+
 local function done(self, r)
+  if r.thread and not r.waiting then
+    if not r.last then return say(self, "No posts to archive") end
+    if r.stored then return say(self, "Older than 30 days, so it stays in the archive") end
+    if drafts.has(r.key) then return say(self, "Send or clear your draft first.", true) end
+    local count = archive(self, { r }, r.archived)
+    if not count then return end
+    say(self, count == 0 and "Conversation changed. Review it first." or r.archived and "Restored" or "Archived", count == 0)
+    return refresh(self, true)
+  end
   local _, changed = editor(r)
   if changed then return say(self, "Question changed. Clear the old draft before marking done.", true) end
   local t, next_id = r.pending or r, next_key(self)
@@ -255,7 +300,9 @@ local function action(self, name, arg)
   elseif name == "view" and c.mode == "inbox" then
     s.view, s.open = s.view % #model.views + 1, false
     apply(self)
+    if s.view == model.archive_view then refresh(self) end
   elseif name == "refresh" then refresh(self, true)
+  elseif name == "archive" and c.mode == "inbox" then clear_inbox(self)
   elseif r then
     if name == "skip" then
       local i = index_of(c.rows, next_key(self))
@@ -277,6 +324,7 @@ end
 local shortcuts = {
   ["ctrl+f"] = "filter", ["ctrl+k"] = "compact", ["ctrl+n"] = "skip", ["ctrl+d"] = "done",
   ["ctrl+g"] = "go", ["ctrl+p"] = "choose", ["ctrl+u"] = "clear", ["ctrl+r"] = "refresh",
+  ["ctrl+l"] = "archive",
   tab = "view", esc = "back",
 }
 

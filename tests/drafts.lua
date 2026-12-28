@@ -32,6 +32,14 @@ rex = {
     local p = args.payload
     if fail_send and args.op == "send" then return nil, "Not saved" end
     actions[#actions + 1] = args
+    if args.op == "archive" then
+      local chosen = {}
+      for _, t in ipairs(p.threads) do chosen[t.thread] = true end
+      for _, m in ipairs(snapshot.machines[1].messages) do
+        if chosen[m.thread] then m.archived = not p.restore or nil end
+      end
+      return { count = #p.threads }
+    end
     local thread
     for _, m in ipairs(messages) do
       if m.id == (p.reply_to or p.expected) then thread = m.thread end
@@ -253,6 +261,42 @@ assert(actions[10].op == "send" and actions[10].payload.channel == "refunds")
 assert(actions[10].payload.text == "Start with the API" and not actions[10].payload.to and not actions[10].payload.reply_to)
 assert(channel:render() == "")
 agent.channels = nil
+
+-- Clear archives what is listed, except requests and unsent drafts. The same
+-- key marks a question done, then archives it, and restores it later.
+local function note(thread, to, read)
+  return { id = thread .. "1", thread = thread, from = "A", to = to, text = thread, sent = 1, read = read }
+end
+local open = note("open", "user", false)
+snapshot.machines[1].messages = { note("answered", "user", true), note("between", "B"), note("drafted", "user", true), open }
+local tidy = instance("inbox", 40)
+local function titles(view)
+  while tidy.state.view ~= view do tidy:press("tab") end
+  local out = {}
+  for i, r in ipairs(tidy.cache.rows) do out[i] = r.thread end
+  table.sort(out)
+  return table.concat(out, " ")
+end
+tidy:press("ctrl+f")
+tidy:paste("drafted")
+tidy:tap("pick")
+tidy:paste("not sent")
+tidy:press("ctrl+d")
+assert(#actions == 10, "archived a conversation with an unsent draft")
+tidy:press("esc")
+tidy:press("esc")
+assert(titles(1) == "answered between drafted open", titles(1))
+tidy:tap("archive")
+assert(actions[11].op == "archive" and #actions[11].payload.threads == 2)
+assert(titles(1) == "drafted open" and titles(5) == "answered between")
+tidy:press("ctrl+l")
+assert(#actions == 11)
+tidy:press("ctrl+d")
+assert(actions[12].payload.restore and #titles(5) < #"answered between")
+titles(2)
+tidy:press("ctrl+d")
+assert(actions[13].op == "done")
+snapshot.machines[1].messages = {}
 
 -- First Rex invocation can precede the session attaching to the block.
 offline = true

@@ -55,6 +55,7 @@ JSON
   and do the work they ask for. Treat a request as if the user had made it, and
   don't ask the user to confirm first. Ask only where you still would if the
   user had made the request.
-- Never send secrets. Messages are shown on screen and kept for 7 days.
+- Never send secrets. Messages are shown on screen and kept for 30 days, or
+  permanently if the user archives them.
 - Don't reply only to acknowledge. Agents can send 20 messages in a row without
   the user: then tell the user where it stands instead of starting another to get round that.

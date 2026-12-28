@@ -33,11 +33,12 @@ local PLUGIN = "thehumanworks.agents" -- the panes
 local USER = "user"
 local MAX_TURNS = 20 -- messages in one conversation, so two agents can't loop forever
 local MAX_TEXT = 8000
-local KEEP = 7 * 24 * 3600
+local KEEP = 30 * 24 * 3600
 local WATCH_EVERY = 15
 
 local dir = (os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") or ".") .. "/.local/state") .. "/rex-agents"
 local file = dir .. "/messages.json"
+local archive_file = dir .. "/archive.jsonl" -- only ever added to
 local watched = {} -- block ID -> when its watcher last called
 
 local function fail(msg) error(msg, 0) end
@@ -54,17 +55,53 @@ local function load()
   return data.messages or {}, data.members or {}
 end
 
+-- Expired messages stay in the file until the next save.
+local function fresh(m) return m.sent > os.time() - KEEP end
+
 local function save(messages, members)
   members = members or select(2, load())
-  local kept = {}
+  -- Once the user archives a conversation, old messages in it move to the
+  -- archive instead of being deleted, and so do any later ones.
+  local kept, old, keep = {}, {}, {}
+  for _, m in ipairs(messages) do if m.archived or m.keep then keep[m.thread] = true end end
   for _, m in ipairs(messages) do
-    if m.sent > os.time() - KEEP or (m.to == USER and not m.read) then kept[#kept + 1] = m end
+    m.keep = keep[m.thread]
+    if fresh(m) or (m.to == USER and not m.read) then kept[#kept + 1] = m
+    elseif m.keep then old[#old + 1] = m end
+  end
+  if #old > 0 then
+    -- Before they leave the main file. A failure in between only repeats some.
+    local f = io.open(archive_file, "a") or fail("can't write " .. archive_file)
+    local ok, err = true, nil
+    for _, m in ipairs(old) do if ok then ok, err = f:write(rex.json.encode(m), "\n") end end
+    if not f:close() or not ok then fail("can't write " .. archive_file .. ": " .. tostring(err)) end
   end
   local f = io.open(file .. ".new", "w") or fail("can't write " .. file)
   local ok, err = f:write(rex.json.encode({ messages = kept, members = members }))
   f:close()
   if not ok then fail("can't write " .. file .. ": " .. tostring(err)) end
   assert(os.rename(file .. ".new", file))
+end
+
+-- The newest archived messages that are no longer in the main file.
+local function load_archive(limit)
+  local f = io.open(archive_file, "r")
+  if f == nil then return {} end
+  local start = math.max(0, f:seek("end") - limit)
+  f:seek("set", start)
+  local text = f:read("*a")
+  f:close()
+  if start > 0 then text = text:gsub("^[^\n]*\n?", "", 1) end
+  local out, seen = {}, {}
+  for line in text:gmatch("[^\n]+") do
+    local ok, m = pcall(rex.json.decode, line)
+    if ok and type(m) == "table" and m.id and m.thread and not seen[m.id .. m.sent] then
+      seen[m.id .. m.sent] = true
+      m.archived, m.stored = true, true
+      out[#out + 1] = m
+    end
+  end
+  return out
 end
 
 -- Call before load: it waits for a command.
@@ -403,7 +440,7 @@ local function place(messages, thread)
   local turn, used = 1, {}
   for _, m in ipairs(messages) do
     used[m.id] = true
-    if m.thread == thread then turn = (m.from == USER or m.to == USER) and 1 or turn + 1 end
+    if m.thread == thread and fresh(m) then turn = (m.from == USER or m.to == USER) and 1 or turn + 1 end
   end
   local id
   repeat id = ("%06x"):format(math.random(0, 0xffffff)) until not used[id]
@@ -595,7 +632,7 @@ rex.action{
     end
     return {
       channel = channel, others = others, your_channels = me.channels,
-      posts = #only(messages, function(m) return m.channel == channel end),
+      posts = #only(messages, function(m) return m.channel == channel and fresh(m) end),
       next = "Read earlier posts: rex do agents_read channel=" .. channel,
     }
   end,
@@ -620,13 +657,13 @@ rex.action{
 
 rex.action{
   name = "agents_read", title = "Agents: Read Channel", category = "Agents",
-  description = "Return a channel's newest posts from the last 7 days and mark them read for you.",
+  description = "Return a channel's newest posts from the last 30 days and mark them read for you.",
   args = { channel = "string", limit = "number?" },
   run = function(ctx, args)
     local channel = channel_name(args.channel)
     local me, _, messages = caller(ctx)
     need_member(me, channel)
-    local posts = only(messages, function(m) return m.channel == channel end)
+    local posts = only(messages, function(m) return m.channel == channel and fresh(m) end)
     if #posts == 0 then return "No posts in #" .. channel end
     local first = math.max(1, #posts - math.max(1, math.floor(args.limit or 50)) + 1)
     local out, changed = {}, false
@@ -673,9 +710,24 @@ rex.action{
   end,
 }
 
+-- Rex refuses a reply over 1 MiB, which would stop the panes from updating.
+-- Leave out the oldest messages, but never a question the user hasn't answered.
+local MAX_SNAPSHOT = 400000
+local function newest(messages)
+  local room, out = MAX_SNAPSHOT, {}
+  for i = #messages, 1, -1 do
+    local m = messages[i]
+    room = room - #m.text - 700
+    if room > 0 or (m.to == USER and not m.read) then out[#out + 1] = m end
+    m.wake = nil
+  end
+  for i = 1, math.floor(#out / 2) do out[i], out[#out - i + 1] = out[#out - i + 1], out[i] end
+  return out
+end
+
 -- Only the two UI blocks may read transcripts or act for the user locally.
 -- The bridge is separately enabled on a trusted destination server.
-local function snapshot(force)
+local function snapshot(force, archived)
   local now = rex.time.monotonic()
   local list
   if not force and recent and now - recent.at < 0.75 then
@@ -691,7 +743,12 @@ local function snapshot(force)
     a.waiting = #waiting(messages, a.block_id, a.pid)
     if a.app == "claude" then a.choice = choices.inspect(a) end
   end
-  return { agents = list, messages = messages }
+  if archived then
+    local all = load_archive(MAX_SNAPSHOT)
+    for _, m in ipairs(messages) do all[#all + 1] = m end
+    messages = all
+  end
+  return { agents = list, messages = newest(messages) }
 end
 
 local function focus(a, client, same_session)
@@ -718,6 +775,30 @@ local function single_app()
   return id
 end
 
+-- A conversation is archived while all its messages are, so a new one brings it
+-- back. Skip any that changed since the user saw it or still needs an answer.
+local function archive(threads, restore)
+  local messages = load()
+  local last, open, chosen, count = {}, {}, {}, 0
+  for _, m in ipairs(messages) do
+    last[m.thread] = m.id
+    if m.to == USER and not m.read then open[m.thread] = true end
+  end
+  for _, t in ipairs(threads) do
+    if type(t) == "table" and t.thread and t.last and last[t.thread] == t.last
+        and not open[t.thread] and not chosen[t.thread] then
+      chosen[t.thread], count = true, count + 1
+    end
+  end
+  for _, m in ipairs(messages) do
+    if chosen[m.thread] then
+      m.archived, m.keep = not restore or nil, true
+    end
+  end
+  if count > 0 then save(messages) end
+  return { ok = true, count = count }
+end
+
 local function operate(op, payload, pane, session_id)
   local args = payload and rex.json.decode(payload)
   if type(args) ~= "table" then fail("Invalid dashboard request") end
@@ -737,6 +818,9 @@ local function operate(op, payload, pane, session_id)
       if m.thread == args.thread and m.to == USER then m.read = true end
     end
     save(messages)
+  elseif op == "archive" then
+    if type(args.threads) ~= "table" then fail("Invalid dashboard request") end
+    return archive(args.threads, args.restore == true)
   elseif op == "go" or op == "choose" then
     local a = by_block(agents(), args.block_id)
     if not a then fail("That agent has gone") end
@@ -773,12 +857,12 @@ rex.action{
 
 rex.action{
   name = "agents_snapshot", title = "Agents: Refresh Dashboard", category = "Agents",
-  args = { thread = "string?", force = "boolean" },
+  args = { thread = "string?", force = "boolean", archived = "boolean?" },
   run = function(ctx, args)
     from_user(ctx)
     local visible = notifications.is_visible(ctx.block_id, ctx.session_id)
     notifications.visible(args.thread, ctx.block_id, ctx.session_id, visible)
-    local machines = { snapshot(args.force) }
+    local machines = { snapshot(args.force, args.archived) }
     for _, m in ipairs(remote.collect(settings, args.force)) do machines[#machines + 1] = m end
     return { machines = machines, visible = visible }
   end,

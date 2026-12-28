@@ -132,6 +132,48 @@ test_rex send-key -s dashboard -b "$inbox" ctrl+d
 wait_for_text "$inbox" 'Hold stable'
 check_messages 'assert(#ms == 5 and not ms[4].read and ms[5].read)' >/dev/null
 
+# Clear archives the answered conversation, not the one that needs a reply.
+# It stays on disk, in the Archived view, and can be restored.
+test_rex send-key -s dashboard -b "$inbox" esc esc tab tab tab tab
+test_rex block call -s dashboard -b "$inbox" resize '{"columns":120,"rows":30}' >/dev/null
+wait_for_text "$inbox" 'Update docs?'
+wait_for_text "$inbox" 'Ctrl+L clear'
+test_rex send-key -s dashboard -b "$inbox" ctrl+l
+wait_for_text "$inbox" 'Archived 1 conversation'
+if grep -Fq 'Update docs?' "$dir/screen"; then echo 'Archived conversation is still listed' >&2; exit 1; fi
+grep -Fq 'Ship stable?' "$dir/screen"
+check_messages 'assert(#ms == 5 and ms[5].archived and not ms[1].archived and not ms[4].archived)' >/dev/null
+test_rex send-key -s dashboard -b "$inbox" tab tab tab tab
+wait_for_text "$inbox" 'Update docs?'
+wait_for_text "$inbox" ' Restore '
+test_rex send-key -s dashboard -b "$inbox" ctrl+d
+wait_for_text "$inbox" 'Nothing archived'
+check_messages 'assert(#ms == 5 and not ms[5].archived)' >/dev/null
+
+# After 30 days an archived conversation moves to the archive file. It can be
+# read in the Archived view, but no longer restored. A damaged line is skipped.
+python3 - "$dir/state/rex-agents" <<'PY'
+import json, sys, time
+path = sys.argv[1] + "/messages.json"
+data = json.load(open(path))
+old = {"id": "old1", "thread": "old1", "turn": 1, "from": "gone", "to": "user", "read": True,
+       "sent": int(time.time()) - 31 * 86400, "archived": True, "text": "Rename the \"repo\"?\nSecond line"}
+data["messages"].insert(0, old)
+json.dump(data, open(path, "w"))
+open(sys.argv[1] + "/archive.jsonl", "w").write("{damaged\n")
+PY
+action "$agent" agents_send to=user 'text=Newest question' >/dev/null
+check_messages 'assert(#ms == 6 and ms[1].id ~= "old1")' >/dev/null
+test_rex send-key -s dashboard -b "$inbox" ctrl+r
+wait_for_text "$inbox" 'Second line'
+if grep -Fq ' Restore ' "$dir/screen"; then echo 'Offered to restore stored history' >&2; exit 1; fi
+test_rex send-key -s dashboard -b "$inbox" tab
+wait_for_text "$inbox" 'Newest question'
+if grep -Fq 'Rename the' "$dir/screen"; then echo 'Stored history is in the main view' >&2; exit 1; fi
+test_rex send-key -s dashboard -b "$inbox" tab
+newest=$(check_messages 'assert(ms[6].text == "Newest question"); return ms[6].id' | tr -d '"')
+action "$inbox" agents_user op=done "payload={\"thread\":\"$newest\",\"expected\":\"$newest\"}" >/dev/null
+
 # A terminal with a matching Claude screen alone must never receive a key.
 chooser=$(test_rex new --json --shell=none -c "$dir" chooser -- sh -c '
   stty -icanon -echo min 1

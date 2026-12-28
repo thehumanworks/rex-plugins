@@ -109,6 +109,7 @@ local function add_machine(data, machine, visible, now, counts)
     local t = thread(m.thread, m.channel)
     t.messages[#t.messages + 1] = m
     t.last, t.order = m, i
+    if not m.archived then t.current = true end
     if m.to == "user" then
       t.mine, t.answer = true, m
       if not m.read then t.waiting = true end
@@ -123,6 +124,8 @@ local function add_machine(data, machine, visible, now, counts)
       t.agent, t.agent_key = owner.agent, owner.key
       if t.waiting and (not owner.pending or t.order > owner.pending.order) then owner.pending = t end
     end
+    t.archived = t.last ~= nil and not t.current
+    t.stored = t.archived and t.last.stored -- history that agents can't answer any more
     t.need, t.time = t.waiting, t.last and t.last.sent or 0
     if t.channel then
       t.title = "#" .. t.channel
@@ -193,7 +196,8 @@ function M.build(snapshot)
   return data
 end
 
-M.views = { "All", "Needs you", "Conversations", "Agent activity" }
+M.views = { "All", "Needs you", "Conversations", "Agent activity", "Archived" }
+M.archive_view = 5
 local function matches(row, query)
   if query == "" then return true end
   local a = row.agent or {}
@@ -214,8 +218,10 @@ end
 function M.filter(rows, view, query)
   local result = {}
   for _, row in ipairs(rows) do
-    if (view == 1 or view == 2 and row.need or view == 3 and row.mine
-        or view == 4 and row.thread and (row.channel or not row.mine)) and matches(row, query) then
+    local shown = view == 1 or view == 2 and row.need or view == 3 and row.mine
+      or view == 4 and row.thread and (row.channel or not row.mine)
+    if row.archived or view == M.archive_view then shown = row.archived and view == M.archive_view end
+    if shown and matches(row, query) then
       result[#result + 1] = row
     end
   end

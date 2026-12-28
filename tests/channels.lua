@@ -1,7 +1,8 @@
 -- Several synthetic agents share one message store. The live test covers real
 -- terminals. This one injects failures and process changes between Rex calls.
-local actions, inputs, panes, store, broken = {}, {}, {}, {}, {}
-local starts = 0
+local actions, inputs, panes, store, broken, archived = {}, {}, {}, {}, {}, {}
+local full = false
+local starts, now = 0, 100
 local function pane(id, app, session)
   panes[#panes + 1] = { id = id, app = app, session = session, pid = 10 + #panes, state = "idle" }
   return panes[#panes], { session_id = session, block_id = id }
@@ -58,8 +59,15 @@ local api = {
 }
 local env = setmetatable({
   rex = api, require = function(name) return assert(modules[name]) end,
-  os = { time = function() return 100 end, date = os.date, getenv = function() return "." end, rename = function() return true end },
-  io = { open = function()
+  os = { time = function() return now end, date = os.date, getenv = function() return "." end, rename = function() return true end },
+  io = { open = function(path)
+    if path:find("archive.jsonl", 1, true) then
+      return { close = function() return true end, write = function(_, t)
+        if full then return nil, "disk full" end
+        archived[#archived + 1] = t
+        return true
+      end }
+    end
     return { read = function() return store end, close = empty, write = function(_, t) store = t; return true end }
   end },
 }, { __index = _G })
@@ -197,4 +205,65 @@ assert(rows[1].channels[1] == "refunds" and rows[2].channels[1] == "docs")
 assert(not rows[3].channels and not rows[4].channels)
 local limited = actions.agents_read(A, { channel = "refunds", limit = 2 })
 assert(limited:find("Newest 2 of", 1, true) and limited:find("Anyone?", 1, true) and not limited:find("Carrying on", 1, true))
+
+-- The user archives conversations. Nothing archived is ever deleted. It moves
+-- to its own file when it would have expired.
+local day = 24 * 3600
+store = {}
+local function archive(threads, restore)
+  return actions.agents_user(USER, { op = "archive", payload = { threads = threads, restore = restore } }).count
+end
+local function texts(list)
+  local out = {}
+  for i, m in ipairs(list or store.messages) do out[i] = m.text .. (m.archived and "*" or "") end
+  return table.concat(out, " ")
+end
+local ask = send(A, { to = "user", text = "ask" }).id
+assert(archive{ { thread = ask, last = ask } } == 0, "an unanswered question was archived")
+local answer = user{ reply_to = ask, text = "yes" }.id
+assert(archive{ { thread = ask, last = ask } } == 0, "archived a conversation the user hasn't seen")
+assert(archive{ { thread = ask, last = answer }, { thread = ask, last = answer }, { thread = "none", last = "x" } } == 1)
+assert(texts() == "ask* yes*")
+refuse("only the user", "agents_user", A, { op = "archive", payload = { threads = {} } })
+refuse("Invalid", "agents_user", USER, { op = "archive", payload = {} })
+local other = send(D, { to = "user", text = "other" }).id
+actions.agents_user(USER, { op = "done", payload = { thread = other, expected = other } })
+-- A reply brings the conversation back, and the agent can still give one.
+now = now + 28 * day
+local late = send(A, { reply_to = answer, text = "late" }).id
+actions.agents_user(USER, { op = "done", payload = { thread = ask, expected = late } })
+assert(texts() == "ask* yes* other late", texts())
+now = now + 3 * day
+full = true
+refuse("disk full", "agents_send", D, { to = "user", text = "not lost" })
+assert(texts() == "ask* yes* other late", "messages left before they were archived")
+full, archived = false, {}
+send(D, { to = "user", text = "later" })
+assert(texts() == "late later" and texts(archived) == "ask* yes*", texts() .. "/" .. texts(archived))
+-- The late reply belongs to an archived conversation, so it isn't lost either.
+-- Restoring doesn't change that.
+assert(archive{ { thread = ask, last = late } } == 1 and texts() == "late* later")
+assert(archive({ { thread = ask, last = late } }, true) == 1 and texts() == "late later")
+now = now + 31 * day
+send(D, { to = "user", text = "end" })
+assert(texts() == "later end" and texts(archived) == "ask* yes* late", texts(archived))
+
+-- A busy week can't stop the Inbox. An unanswered question is always in it.
+store.messages = { { id = "q", thread = "q", from = "aaaaaa", to = "user", text = "old question", sent = now } }
+for i = 1, 3000 do
+  store.messages[i + 1] = { id = "m" .. i, thread = "m" .. i, from = "aaaaaa", to = "bbbbbb", text = ("x"):rep(500), sent = now, read = true }
+end
+local seen = actions.agents_snapshot(USER, { force = true }).machines[1].messages
+assert(#seen < 500 and seen[1].id == "q" and seen[2].id ~= "m1" and seen[#seen].id == "m3000")
+
+-- Expired posts don't count toward a channel's limit.
+store = {}
+actions.agents_join(A, { channel = "refunds" })
+local last
+for _ = 1, 20 do last = post(A, "old").id end
+assert(archive{ { thread = "#refunds", last = last } } == 1)
+assert(not pcall(post, A, "too many"))
+now = now + 31 * day
+assert(post(A, "new week").status and actions.agents_join(D, { channel = "refunds" }).posts == 1)
+assert(#store.messages == 1)
 print("channels passed")

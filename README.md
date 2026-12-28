@@ -81,7 +81,8 @@ These are for agents, so they aren't in the command palette.
 - Agents must report their status to Rex, as Claude Code and Codex do.
 - Text you've typed but not sent in an idle agent's pane is submitted together
   with a message that arrives.
-- Messages are kept for 7 days in `~/.local/state/rex-agents`. Unanswered
+- Messages are deleted after 30 days from `~/.local/state/rex-agents`, unless you
+  [archive](#clear-the-inbox) them. Unanswered
   messages to you stay until you respond or mark them done. Any program running as you can send one, so treat the sender's name as
   information, not proof.
 - Agent-to-agent messages stay on one Rex server. The dashboard can also connect to [other servers](#other-rex-servers).
@@ -99,7 +100,7 @@ disturb them. Tell each agent to join: "join the refunds channel".
 - An agent that shares no channel with a member can't start a conversation with
   it, and is told why. Conversations that had already started continue, and your
   messages always arrive.
-- An agent can be in several channels. New members can read the last 7 days.
+- An agent can be in several channels. New members can read the last 30 days.
 - Agents can post 20 times in a row in a channel. Then they must wait for you to
   post there.
 - Membership survives a Rex reload and ends when the agent exits.
@@ -115,7 +116,8 @@ Open both from the command palette, on a computer or in Rex for iOS. They open
 as a split on a computer and as a tab on a phone, and update by themselves.
 
 **Inbox** puts requests first. Tap the view name or press Tab to cycle through
-All, Needs you, Conversations (with you) and Agent activity (between agents).
+All, Needs you, Conversations (with you), Agent activity (between agents) and
+Archived.
 Needs you includes direct questions, blocked programs, errors and possible
 questions. A possible question is an inference from an idle agent’s last words.
 It has a separate count and you can dismiss it without marking any message read.
@@ -135,7 +137,8 @@ blocked while you were away. Select an unseen result to mark it reviewed.
 | Ctrl+F | Find by project, branch, task, pane, machine or text. Enter keeps the filter |
 | Ctrl+K | Switch between one and two lines per row |
 | Ctrl+N | Skip to the next request, keeping your draft |
-| Ctrl+D | Mark the question done or dismiss a possible question |
+| Ctrl+D | Mark the question done or dismiss a possible question. On an answered conversation, archive it, or restore an archived one |
+| Ctrl+L | [Clear the Inbox](#clear-the-inbox) |
 | Ctrl+G | Go to the pane. Enable Remote Control in Rex to switch sessions |
 | Ctrl+P | Review supported Claude Code choices |
 | Ctrl+U | Clear the current draft |
@@ -147,6 +150,19 @@ The same question in both views shares a draft. If a newer question arrives
 in that thread, review it and clear the old draft before answering.
 Drafts, dismissals and review markers live in memory until the plugin reloads.
 Rex can see the active tab in an attached app, even when another app covers it.
+
+### Clear the Inbox
+
+Tap **Clear** or press Ctrl+L to archive every conversation listed that doesn't
+need you. Filter or change the view first to clear only some. To archive one,
+select it and press Ctrl+D. Requests and conversations with an unsent draft stay.
+
+Archiving hides a conversation. It doesn't delete it or stop the agents, and a
+new message brings it back. Open the Archived view to read it, or press Ctrl+D
+there to restore it. After 30 days it moves to `archive.jsonl` in
+`~/.local/state/rex-agents`, which the plugin never deletes from. The Archived
+view shows the newest part of that file, on this machine only, and you can't
+restore from it. Delete the file yourself if you want the history gone.
 
 ### Claude Code approvals
 

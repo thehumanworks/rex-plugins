@@ -67,6 +67,16 @@ assert(#old.members == 0 and model.who(old.last, "to"):find("only"))
 a.channels, b.channels = nil, nil
 for i = 6, 4, -1 do machine.messages[i] = nil end
 
+-- Archived conversations are only in their own view until a new message.
+machine.messages[2].archived, machine.messages[3].archived = true, true
+data = model.build(s)
+assert(#model.filter(data.inbox, 1, "integration") == 0 and #model.filter(data.inbox, 4, "integration") == 0)
+assert(#model.filter(data.inbox, 5, "") == 1 and model.filter(data.inbox, 5, "integration")[1].thread == "other")
+machine.messages[4] = { thread = "other", id = "z", from = "B", to = "A", text = "Again", sent = 9 }
+data = model.build(s)
+assert(#model.filter(data.inbox, 5, "") == 0 and #model.filter(data.inbox, 4, "integration") == 1)
+machine.messages[4], machine.messages[2].archived, machine.messages[3].archived = nil, nil, nil
+
 -- Two servers can have identical block, PID and message IDs.
 s.machines[2] = { host = "builder", agents = { a }, messages = { request }, readonly = true }
 data = model.build(s)

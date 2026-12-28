@@ -62,7 +62,7 @@ local function list(self, f, y, width, height)
   c.first = first
   if #c.rows == 0 then
     local none = c.search.text ~= "" and "No matches" or c.mode == "list" and "No active agents"
-      or s.view == 2 and "Nothing needs you" or "No messages"
+      or s.view == 2 and "Nothing needs you" or s.view == model.archive_view and "Nothing archived" or "No messages"
     f:print(2, y, dim, cut(none, width - 2))
   end
   for i = first, math.min(#c.rows, first + fit - 1) do
@@ -186,8 +186,9 @@ local function detail(self, f, x, y, width, height, field, changed)
   if not c.wide then bar("Back", "back") end
   if locked then return end
   if r.agent and r.agent.choice and not r.thread then bar("Choose", "choose") end
-  if changed then bar("Clear", "clear") elseif compose then bar("Send", "send") end
-  if r.waiting or r.pending or r.hint then bar(r.hint and "Dismiss" or "Done", "done") end
+  if changed then bar("Clear draft", "clear") elseif compose then bar("Send", "send") end
+  if r.waiting or r.pending or r.hint then bar(r.hint and "Dismiss" or "Done", "done")
+  elseif r.thread and r.last and not r.stored then bar(r.archived and "Restore" or "Archive", "done") end
   if r.need then bar("Skip", "skip") end
   if r.agent then bar(width < 38 and "Go" or "Go to pane", "go") end
 end
@@ -220,7 +221,7 @@ function M.draw(self, f, field, changed)
     if c.finding then line:field(c.search) else line:print(1, 1, dim, cut(c.search.text, line.width)) end
   else
     local hint = ""
-    for _, entry in ipairs{ "Ctrl+F find", "Ctrl+K compact", "Ctrl+N next", "Ctrl+G go", "Ctrl+P choose" } do
+    for _, entry in ipairs{ inbox and "Ctrl+F find · Ctrl+L clear" or "Ctrl+F find", "Ctrl+K compact", "Ctrl+N next", "Ctrl+G go", "Ctrl+P choose" } do
       local longer = hint == "" and entry or join(hint, entry)
       if rex.text.width(longer) > f.width then break end
       hint = longer
@@ -239,6 +240,7 @@ function M.draw(self, f, field, changed)
     local bar = buttons(self, f, 1, f.height, c.split, 1)
     if inbox then bar(model.views[s.view], "view") end
     bar(c.finding and "OK" or "Find", "filter")
+    if inbox and s.view ~= model.archive_view then bar("Clear", "archive") end
     bar(s.compact and "Full" or "Compact", "compact")
     bar("Refresh", "refresh")
   end
