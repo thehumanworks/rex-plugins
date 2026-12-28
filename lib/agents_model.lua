@@ -73,6 +73,10 @@ local function add_machine(data, machine, visible, now, counts)
       or machine.readonly and " · read only" or " · online")
   end
   for _, a in ipairs(machine.agents or {}) do
+    -- An older server may still offer a terminal-based choice. Never arm it.
+    local p = a.choice
+    if p and (type(p.request) ~= "string" or type(p.text) ~= "string"
+        or type(p.count) ~= "number" or p.count < 2 or p.count > 4) then a.choice = nil end
     local id = key(machine, "a", a.block_id .. "/" .. tostring(a.pid))
     local r = { key = id, agent_key = id, agent = a, machine = machine }
     r.blocked = a.state == "blocked" or a.background_blocked

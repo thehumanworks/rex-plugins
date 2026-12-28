@@ -24,17 +24,20 @@ case $0 in
 esac
 
 usage() {
-  echo "usage: install.sh [--uninstall] PLUGIN..."
+  echo "usage: install.sh [--uninstall | --claude-hook] PLUGIN..."
+  echo "  --claude-hook  enable Claude Code permission requests for agents (needs python3)"
   echo "plugins:"
   for f in "$src"/plugins/*.lua; do echo "  $(basename "$f" .lua)"; done
 }
 
 uninstall=false
+claude_hook=false
 names=
 for arg in "$@"; do
   case $arg in
     -h | --help) usage; exit 0 ;;
     --uninstall) uninstall=true ;;
+    --claude-hook) claude_hook=true ;;
     *[!a-z0-9_]*) usage >&2; die "unknown argument: $arg" ;;
     *)
       [ -f "$src/plugins/$arg.lua" ] || { usage >&2; die "no plugin named $arg"; }
@@ -43,6 +46,33 @@ for arg in "$@"; do
   esac
 done
 [ -n "$names" ] || { usage >&2; exit 1; }
+claude_home=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+if [ "$claude_hook" = true ]; then
+  [ "$uninstall" = false ] || die "--uninstall removes the hook automatically. Omit --claude-hook."
+  case " $names " in
+    *" agents "*) ;;
+    *) die "--claude-hook requires the agents plugin" ;;
+  esac
+  if [ ! -d "$claude_home" ] && ! command -v claude >/dev/null; then
+    die "Claude Code not found. Set up Claude Code first or set CLAUDE_CONFIG_DIR to its directory."
+  fi
+fi
+
+configure_hook() {
+  script=$claude_home/hooks/rex-agents.py
+  if [ "$uninstall" = true ]; then
+    action=uninstall
+    # Also clean up a registration whose script has gone missing.
+    [ -f "$script" ] || grep -qsF 'rex-agents.py' "$claude_home/settings.json" || return 0
+  elif [ "$claude_hook" = true ]; then
+    action=install
+  else
+    [ -f "$script" ] || return 0
+    action=update
+  fi
+  command -v python3 >/dev/null || die "python3 is required to $action the Claude Code hook"
+  python3 -I "$src/hooks/configure.py" "$action" "$claude_home"
+}
 
 config=${REX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua}
 dir=$(dirname "$config")
@@ -55,7 +85,7 @@ ours() { [ "$(head -n 1 "$1")" = "-- rex-plugins: $2" ]; }
 
 # Where Claude Code, and Codex and most others, read skills.
 skills() {
-  for home in "$HOME/.claude" "$HOME/.agents"; do
+  for home in "$claude_home" "$HOME/.agents"; do
     [ -d "$home" ] || continue
     skill=$home/skills/rex-$1
     if [ -e "$skill" ] && ! grep -qs "Installed by rex-plugins" "$skill/SKILL.md"; then
@@ -83,6 +113,7 @@ for name in $names; do
       die "$dir/$f is not from rex-plugins. Move it away first."
     fi
   done
+  if [ "$name" = agents ]; then configure_hook; fi
   if [ "$uninstall" = true ]; then
     # Written through, not replaced: init.lua may be a link into dotfiles.
     rest=$(grep -vxF "$line" "$config" || true)

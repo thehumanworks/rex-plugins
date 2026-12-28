@@ -56,4 +56,9 @@ assert(data.inbox[1].key ~= data.inbox[2].key and data.list[1].key ~= data.list[
 assert(model.filter(data.inbox, 2, "builder")[1].machine.readonly)
 s.machines[2].problem, s.machines[2].stale = "offline", true
 assert(model.build(s).hosts[1]:find("offline"))
+-- Older machines expose scraped terminal prompts without a hook. They must
+-- remain navigable but cannot offer a permission action.
+c.choice = { text = "Old prompt", options = { "Yes", "No" } }
+data = model.build(s)
+assert(not model.filter(data.list, 1, "review branch")[1].agent.choice)
 print("Dashboard model passed")

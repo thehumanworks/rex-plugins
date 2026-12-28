@@ -118,15 +118,14 @@ test_rex send-key -s dashboard -b "$inbox" ctrl+d
 wait_for_text "$inbox" 'Hold stable'
 check_messages 'assert(#ms == 5 and not ms[4].read and ms[5].read)' >/dev/null
 
-# Filter to a second, synthetic agent. A supported permission choice must
-# send just the selected digit to its terminal after the user arms the prompt.
-test_rex new --shell=none -c "$dir" chooser -- sh -c '
+# A terminal with a matching Claude screen alone must never receive a key.
+chooser=$(test_rex new --json --shell=none -c "$dir" chooser -- sh -c '
   stty -icanon -echo min 1
   printf "\033]7501;state=blocked:kind=permission:app=claude-code\007"
   printf "%s\n" "───────────────────────────────" " Bash command" "  make test" "" \
     " Do you want to proceed?" " ❯ 1. Yes" "   2. No" "" " tab to amend · esc to cancel"
   dd bs=1 count=1 of="$1" 2>/dev/null
-  sleep 60' sh "$dir/choice" >/dev/null
+  sleep 60' sh "$dir/choice" | sed -n 's/.*"\(block:[^"]*\)".*/\1/p')
 wait_for_text "$list" claude
 # The list shares the pending question's editor. Wheel navigation must
 # change its recipient and draft together, then restore the original pair.
@@ -136,7 +135,7 @@ wheel() {
 }
 wait_for_text "$list" 'Hold stable'
 wheel 1
-wait_for_text "$list" 'Choose to review'
+wait_for_text "$list" 'Open the agent pane'
 if grep -Fq 'Hold stable' "$dir/screen"; then echo 'Draft moved to another agent' >&2; exit 1; fi
 wheel -1
 wait_for_text "$list" 'Hold stable'
@@ -144,16 +143,34 @@ wait_for_text "$list" 'Hold stable'
 test_rex send-key -s dashboard -b "$list" ctrl+f
 test_rex send -s dashboard -b "$list" claude
 test_rex send-key -s dashboard -b "$list" enter ctrl+p
+wait_for_text "$list" 'Open the agent pane'
+
+start_hook() {
+  REX_BLOCK="$chooser" python3 -I hooks/rex-agents.py < "$dir/event" > "$dir/decision" &
+  hook=$!
+  wait_for_text "$list" 'Choose to review'
+  test_rex send-key -s dashboard -b "$list" ctrl+p
+  wait_for_text "$list" 'Read before choosing'
+}
+cat > "$dir/event" <<'JSON'
+{"hook_event_name":"PermissionRequest","session_id":"abc","tool_name":"Bash","tool_input":{"command":"make test"}}
+JSON
+start_hook
 wait_for_text "$list" 'make test'
-test ! -s "$dir/choice"
 test_rex send-key -s dashboard -b "$list" 2
-limit=$(( $(date +%s) + 5 ))
-while [ ! -s "$dir/choice" ]; do
-  if [ "$(date +%s)" -ge "$limit" ]; then
-    test_rex capture -s dashboard -b "$list" --trim >&2
-    exit 1
-  fi
-  sleep 0.1
-done
-test "$(cat "$dir/choice")" = 2
+wait "$hook"
+python3 -c 'import json,sys; assert json.load(sys.stdin) == {"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny"}}}' < "$dir/decision"
+wait_for_text "$list" 'Open the agent pane'
+start_hook
+test_rex send-key -s dashboard -b "$list" 1
+wait "$hook"
+python3 -c 'import json,sys; assert json.load(sys.stdin)["hookSpecificOutput"]["decision"] == {"behavior":"allow"}' < "$dir/decision"
+wait_for_text "$list" 'Open the agent pane'
+# Cancel while armed. The same command in a later invocation gets a new ID.
+start_hook
+kill -TERM "$hook"
+wait "$hook"
+test ! -s "$dir/decision"
+wait_for_text "$list" 'Open the agent pane'
+test ! -s "$dir/choice"
 echo "Isolated dashboard passed"

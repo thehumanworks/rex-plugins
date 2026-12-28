@@ -215,7 +215,7 @@ snapshot.machines[1] = { agents = { agents[1] }, messages = {} }
 local agent = agents[1]
 agent.state = "blocked"
 agent.choice = { block_id = "A", pid = 123, text = ("full command "):rep(120),
-  options = { "Yes", "No" }, updated_at = "now" }
+  count = 2, request = "first" }
 local chooser = instance("inbox", 40)
 chooser:tap("pick")
 chooser:tap("choose")
@@ -227,7 +227,7 @@ for _ = 1, 5 do
 end
 assert(chooser.cache.read_all)
 agent.choice = { block_id = "A", pid = 123, text = "different command",
-  options = { "Yes", "No" }, updated_at = "later" }
+  count = 2, request = "second" }
 chooser:tick()
 assert(not chooser.cache.armed and #actions == 8)
 chooser:render()

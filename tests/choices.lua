@@ -1,113 +1,121 @@
--- Synthetic Claude Code screens and Rex methods. No terminal receives these keys.
+-- Exercise the real registry with a controlled clock. No terminal input
+-- method is available to consume a decision on behalf of the hook.
+local now = 0
+rex = { time = { monotonic = function() return now end } }
 local choices = dofile("lib/agents_choices.lua")
-local row = {
-  block_id = "pane", session_id = "session", app = "claude", pid = 44,
-  state = "blocked", kind = "permission", updated_at = "2026-12-28T00:00:01Z",
-}
-local rule = ("─"):rep(40)
-local command = table.concat({
-  "previous output", rule, " Bash command", "  make test", "",
-  " Do you want to proceed?", " ❯ 1. Yes", "   2. Yes, and remember",
-  "      for this repository", "   3. No", "", " tab to amend · esc to cancel", "",
-}, "\n")
-local question = table.concat({
-  rule, " Ask · Branch", "", " Which branch?", "", "   1. Main", "      Stable",
-  " ❯ 2. Release", "   3. Type something else", " ↑/↓ to navigate · enter to select · esc to cancel",
-}, "\n")
-local screen, root, pressed, failure = command, {
-  app = "claude-code", owner = { pid = row.pid }, state = row.state,
-  kind = row.kind, updated_at = row.updated_at,
-}, {}
-local old_rex = rex
-rex = { block = {} }
-function rex.block.call(creator, method, args)
-  assert(creator == "com.superlogical.terminal")
-  assert(args.block_id == "pane" and args.session_id == "session")
-  if method == "format" then
-    assert(args.area.from.tag == "active")
-    return { content = screen }
-  elseif method == "program_status" then
-    return { records = { { id = "background" }, root } }
-  end
-  assert(method == "input" and #args.parts == 1)
-  pressed[#pressed + 1] = args.parts[1].key
-  if failure then return nil, failure end
-  return {}
+local a = { app = "claude", block_id = "pane", session_id = "session", pid = 42 }
+local other = { app = "claude", block_id = "second", session_id = "session", pid = 42 }
+for _, row in ipairs({ a, other }) do
+  row.state, row.kind, row.updated_at = "blocked", "permission", "stamp"
+end
+local function id(n) return ("%032x"):format(n) end
+local function hook(op, request, row, kind)
+  return choices.hook(row or a, {
+    op = op, request = request, text = "Same command", count = 2, kind = kind or "permission",
+  })
 end
 
-local original = assert(choices.inspect(row))
-assert(original.text:find("make test", 1, true))
-assert(not original.text:find("previous output", 1, true))
-assert(#original.options == 3 and original.options[2]:find("for this repository", 1, true))
-for _, text in ipairs({
-  "", command:sub((command:find(" Bash command"))), command .. "other text",
-  command:gsub("previous output\n" .. rule, "─"),
-  command:gsub("esc to cancel", "esc to cancel > text"),
-  command:gsub("make test", "make …"), command:gsub("make test", "5 more lines"),
-  command:gsub("❯", " "), command:gsub("3%. No", "4. No"),
-  command:gsub("   3%. No", " ❯ 3. No"), command:gsub("3%. No", "3. [ ] No"),
-  command:gsub("tab to amend", "type your comment"), command:gsub("make test", "make\027test"),
-  command:gsub("2%. Yes", "1. Yes"), command:gsub("   2%.", "  2."),
-  command:gsub("make test", "make test … +10"), command:gsub("make test", "make \226\128\174test"),
-  (command:gsub("3%. No", "3. No\n $ ")),
-}) do
-  screen = text
-  assert(not choices.inspect(row), "Unexpected choice in " .. text)
-end
-local function refused(choice, n)
-  local count = #pressed
-  local sent, err = choices.answer(row, choice, n)
-  assert(not sent and err and #pressed == count, tostring(err))
-end
-screen = command:gsub("make test", "make lint")
-refused(original, 1)
-screen = command:gsub("Yes", "OK")
-refused(original, 1)
-screen = command:gsub(" ❯ 1%.", "   1."):gsub("   3%.", " ❯ 3.")
-refused(original, 1)
-screen = command
-original.block_id = "other"
-refused(original, 1)
-original.block_id = row.block_id
-for _, pair in ipairs({
-  { "app", "codex" }, { "kind", "auth" }, { "state", "idle" },
-  { "updated_at", "2026-12-28T00:00:02Z" }, { "owner", { pid = 77 } },
-}) do
-  local name, value = pair[1], pair[2]
-  local before = root[name]
-  root[name] = value
-  refused(original, 1)
-  root[name] = before
-end
-row.app = "codex"
-assert(not choices.inspect(row))
-refused(original, 1)
-row.app = "claude"
-for _, n in ipairs({ 0, 4, 1.5, "2", true }) do refused(original, n) end
-original.options[2] = "No"
-refused(original, 2)
-original = choices.inspect(row)
-assert(choices.answer(row, original, 3))
-assert(#pressed == 1 and pressed[1] == "3")
-refused(original, 3)
+-- Two clients can see the same decision. Only the first answer applies.
+assert(not choices.inspect(a))
+assert(hook("open", id(1)).waiting)
+assert(choices.inspect(a).request == id(1))
+assert(hook("open", id(2)).closed)
+assert(hook("poll", id(2)).closed and hook("poll", id(1), other).closed)
+assert(not choices.answer(a, id(2), 1))
+assert(not choices.answer(other, id(1), 1))
+assert(not choices.answer(a, id(1), 3) and not choices.answer(a, id(1), 1.5))
+assert(choices.answer(a, id(1), 2))
+assert(not choices.answer(a, id(1), 1))
+assert(not choices.inspect(a))
+local result = hook("poll", id(1))
+assert(result.n == 2 and result.request == id(1))
+assert(hook("poll", id(1)).closed)
+assert(hook("open", id(1)).closed, "duplicate open revived consumed request")
 
-screen = question
-row.kind, root.kind = "question", "question"
-row.updated_at, root.updated_at = "2026-12-28T00:01:00Z", "2026-12-28T00:01:00Z"
-local ask = assert(choices.inspect(row))
-assert(ask.options[1] == "Main Stable")
-refused(ask, 3)
-for _, text in ipairs({
-  question:gsub("to navigate", "to switch"), question:gsub("to select", "to toggle"),
-  question:gsub("Ask · Branch", "Ask · Branch · Submit"),
-  (question:gsub("1%. Main", "1. [ ] Main")),
+-- Terminal-side cancellation must revoke even an already queued answer.
+assert(hook("open", id(3)).waiting)
+assert(not choices.answer(a, id(1), 1)) -- identical command, new invocation
+assert(hook("cancel", id(1)).closed and choices.inspect(a).request == id(3))
+assert(choices.answer(a, id(3), 1))
+assert(hook("cancel", id(3)).closed)
+assert(hook("poll", id(3)).closed and hook("open", id(3)).closed)
+assert(hook("cancel", id(4)).closed and hook("open", id(4)).closed)
+
+-- A process, session, or pane change must not transfer a decision.
+assert(hook("open", id(5)).waiting)
+assert(choices.answer(a, id(5), 1))
+a.session_id = "moved"
+assert(hook("poll", id(5)).closed)
+a.pid = 43
+assert(not choices.inspect(a) and not choices.answer(a, id(5), 1))
+assert(hook("open", id(6)).waiting)
+a.pid = 42
+assert(hook("poll", id(6)).closed)
+a.pid = 43
+assert(not choices.inspect(a))
+assert(hook("open", id(8)).waiting)
+assert(hook("open", id(7), other).waiting)
+assert(choices.answer(other, id(7), 2))
+assert(hook("poll", id(7), other).n == 2)
+local invalid = { app = "claude", block_id = "pane", session_id = "session", pid = 0 }
+assert(hook("open", id(80), invalid).closed)
+assert(choices.inspect(a).request == id(8))
+
+-- Five seconds without a poll ends the lease, even after an approval.
+assert(choices.answer(a, id(8), 1))
+now = 5
+assert(hook("poll", id(8)).closed and not choices.answer(a, id(8), 1))
+assert(hook("open", id(8)).closed)
+assert(hook("open", id(9)).waiting)
+for i = 1, 284 do now = now + 1; assert(hook("poll", id(9)).waiting) end
+now = now + 1
+assert(not choices.answer(a, id(9), 1) and hook("poll", id(9)).closed)
+
+-- The native dialog can finish while the PermissionRequest hook survives.
+-- Even a queued answer dies on the next poll. Cached views are read-only.
+for i, change in ipairs({
+  { "state", "idle" }, { "state", "done" }, { "state", "working" },
+  { "updated_at", "new-prompt" }, { "kind", "question" },
 }) do
-  screen = text
-  assert(not choices.inspect(row))
+  local key, value = table.unpack(change)
+  local old, request = a[key], id(10 + i)
+  assert(hook("open", request).waiting)
+  a[key] = value
+  assert(not choices.inspect(a) and not choices.answer(a, request, 1))
+  a[key] = old
+  assert(choices.inspect(a) and choices.answer(a, request, 1))
+  a[key] = value
+  assert(hook("poll", request).closed)
+  a[key] = old
+  assert(hook("poll", request).closed)
 end
-screen, failure = question, "timeout"
-local ok, err = choices.answer(row, ask, 2)
-assert(not ok and err and #pressed == 2 and pressed[2] == "2")
-refused(ask, 2)
-rex = old_rex
-print("choices ok")
+
+-- An open can precede Rex's blocked status. Only a live poll can bind.
+a.state = "working"
+assert(hook("open", id(20), a, "question").waiting)
+now = now + 1
+assert(hook("poll", id(20)).waiting)
+a.state, a.kind = "blocked", "question"
+assert(not choices.inspect(a) and not choices.answer(a, id(20), 1))
+assert(hook("poll", id(20)).waiting)
+assert(choices.inspect(a).kind == "question" and choices.answer(a, id(20), 2))
+assert(hook("poll", id(20)).n == 2)
+assert(hook("open", id(21)).closed) -- permission cannot bind to question
+a.state, a.kind = "working", "permission"
+assert(hook("open", id(22)).waiting)
+now = now + 3
+a.state = "blocked"
+assert(hook("poll", id(22)).closed)
+
+-- A new dialog can open before the old hook's next poll.
+assert(hook("open", id(23)).waiting and choices.answer(a, id(23), 1))
+a.updated_at = "next"
+assert(hook("open", id(24)).waiting)
+assert(hook("poll", id(23)).closed)
+assert(choices.inspect(a).request == id(24))
+assert(choices.answer(a, id(24), 2) and hook("poll", id(24)).n == 2)
+a.updated_at = nil
+assert(hook("open", id(25)).closed)
+a.updated_at = "last"
+assert(choices.hook(a, { op = "open", request = id(26), kind = "permission", count = 3, text = "bad" }).closed)
+print("Permission request lifecycle passed")

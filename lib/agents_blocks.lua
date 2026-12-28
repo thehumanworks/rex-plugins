@@ -104,8 +104,8 @@ end
 local function same_prompt(c)
   local a = c.current and c.current.agent
   local p = a and a.choice
-  return p and c.armed and p.block_id == c.armed.block_id and p.pid == c.armed.pid
-    and p.text == c.armed.text and p.updated_at == c.armed.updated_at
+  return p and c.armed and p.request and p.request == c.armed.request
+    and p.text == c.armed.text and p.count == c.armed.count and p.kind == c.armed.kind
 end
 
 local function refresh(self, force)
@@ -214,10 +214,10 @@ local function choose(self, n)
   if not same_prompt(c) then return say(self, "Prompt changed. Nothing sent.", true) end
   if not c.read_all then return say(self, "Read the rest with ↓ first.", true) end
   local r, choice, next_id = c.current, c.armed, next_key(self)
-  if not choice.options[n] then return end
+  if n < 1 or n > choice.count then return end
   c.armed = nil
-  if act(self, r, "choose", { block_id = r.agent.block_id, choice = choice, n = n }) then
-    say(self, "Choice sent")
+  if act(self, r, "choose", { block_id = r.agent.block_id, request = choice.request, n = n }) then
+    say(self, "Decision queued for Claude")
     advance(self, next_id)
   end
 end

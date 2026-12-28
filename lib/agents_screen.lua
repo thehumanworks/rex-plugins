@@ -163,7 +163,7 @@ local function detail(self, f, x, y, width, height, field, changed)
   if c.armed then
     bar("Cancel", "back")
     if c.read_all then
-      for n in ipairs(c.armed.options) do bar(tostring(n), "number", n) end
+      for n = 1, c.armed.count do bar(tostring(n), "number", n) end
     else bar("Read more ↓", "scroll", body) end
     return
   end

@@ -1,161 +1,96 @@
 -- rex-plugins: agents
--- Only a known single-choice Claude Code prompt can be answered from another pane.
--- The layout checks are based on https://github.com/asilachev/rex-wip/blob/f631a83/wip/prompt.lua
---[[
-MIT License
+-- Only the waiting PermissionRequest hook can apply a decision. No terminal
+-- reads, terminal input, reusable approvals or files containing tool arguments.
+local M, pending, seen = {}, {}, {}
+local LEASE, LIFETIME, STARTUP = 5, 285, 3
+local next_sweep = 0
 
-Copyright (c) 2026 Alex Silachev
+local function expired(p, now)
+  return now >= p.deadline or now - p.last >= LEASE or (not p.stamp and now >= p.bind_by)
+end
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+local function active(block, now)
+  -- Also discard arguments from panes that closed without cancelling.
+  if now >= next_sweep then
+    for b, p in pairs(pending) do if expired(p, now) then pending[b] = nil end end
+    for id, deadline in pairs(seen) do if now >= deadline then seen[id] = nil end end
+    next_sweep = now + 1
+  end
+  local p = pending[block]
+  if p and expired(p, now) then pending[block] = nil; return end
+  return p
+end
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+local function owner(p, a)
+  return a.app == "claude" and p.pid == a.pid and p.session == a.session_id
+end
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-]]
+local function matches(p, a)
+  return p.stamp and owner(p, a) and a.state == "blocked"
+    and a.kind == p.kind and a.updated_at == p.stamp
+end
 
-local choices, submitted = {}, {}
-local TERMINAL = "com.superlogical.terminal"
-
-local function footer(s, kind)
-  local hints = s:lower():gsub("^ +", ""):gsub(" *· *", "\n")
-  local cancel, choose = false, false
-  for hint in hints:gmatch("[^\n]+") do
-    if hint == "esc to cancel" then
-      cancel = true
-    elseif kind == "question" and hint == "enter to select" then
-      choose = true
-    elseif kind == "permission" and (hint == "tab to amend" or hint == "enter to confirm") then
-      choose = true
-    elseif hint ~= "↑/↓ to navigate" then
-      return false
+-- Register one prompt per pane. A PermissionRequest can arrive before Rex
+-- reports blocked. Only live hook calls can bind it, never a cached snapshot.
+function M.hook(a, args)
+  local id = args.request
+  if not a or a.app ~= "claude" or type(a.pid) ~= "number" or a.pid <= 0 or not a.block_id
+      or not a.session_id or type(id) ~= "string" or #id ~= 32 or not id:match("^%x+$") then
+    return { closed = true }
+  end
+  local block, now = a.block_id, rex.time.monotonic()
+  local p = active(block, now)
+  if args.op == "cancel" then
+    -- Cancellation can race the initial open. Remember only the opaque ID.
+    seen[id] = now + LIFETIME
+    if p and p.id == id then pending[block] = nil end
+    return { closed = true }
+  elseif args.op == "open" then
+    if seen[id] or (p and owner(p, a) and (not p.stamp or matches(p, a)))
+        or type(args.text) ~= "string" or #args.text > 16384 or args.text == ""
+        or type(args.count) ~= "number" or args.count % 1 ~= 0 or args.count < 2 or args.count > 4
+        or (args.kind ~= "question" and (args.kind ~= "permission" or args.count ~= 2)) then
+      return { closed = true }
     end
+    seen[id] = now + LIFETIME
+    p = { id = id, pid = a.pid, session = a.session_id, text = args.text,
+      kind = args.kind, count = args.count, deadline = now + LIFETIME, bind_by = now + STARTUP, last = now }
+    pending[block] = p
+  elseif args.op ~= "poll" or not p or p.id ~= id then
+    return { closed = true }
   end
-  return cancel and choose
+  if not p.stamp and owner(p, a) then
+    if a.state ~= "blocked" then return { waiting = true } end
+    if a.updated_at ~= "" then p.stamp = a.updated_at end
+  end
+  -- Claude may leave the hook running after a local decision. Check the
+  -- original blocked status again immediately before releasing the answer.
+  if not matches(p, a) then
+    pending[block] = nil
+    return { closed = true }
+  end
+  if p.answer then
+    pending[block] = nil
+    return { request = id, n = p.answer }
+  end
+  p.last = now
+  return { waiting = true }
 end
 
-local function incomplete(line)
-  -- Directional overrides can display the command differently in a second UI.
-  return line:find("%c") or line:find("\226\128[\170-\174]") or line:find("\226\129[\166-\169]")
-    or line:find("%d+ more line") or line:find("…", 1, true)
-    or line:find("%.%.%.$") or line:lower():find("to expand", 1, true)
+function M.inspect(a)
+  local p = active(a.block_id, rex.time.monotonic())
+  if not p or not matches(p, a) or p.answer then return end
+  return { request = p.id, text = p.text, count = p.count, kind = p.kind }
 end
 
--- Accept a heading, the complete action (for permissions), a question, one
--- column of consecutive numbered answers, exactly one pointer, then key hints.
-local function parse(screen, kind)
-  if type(screen) ~= "string" then return end
-  local content = screen:gsub("[ \n]+$", "")
-  local lines
-  for line in (content .. "\n"):gmatch("([^\n]*)\n") do
-    if #line >= 20 * #"─" and line:gsub("─", "") == "" then lines = {} end
-    if lines then lines[#lines + 1] = line end
+function M.answer(a, request, n)
+  local p = active(a.block_id, rex.time.monotonic())
+  if not p or not matches(p, a) or p.id ~= request or p.answer then
+    return nil, "Request changed or expired. Nothing sent."
   end
-  if not lines or #lines < 6 or not footer(lines[#lines], kind) then return end
-  local options, column, pointers, context, above = {}, nil, 0, 0, ""
-  for i = 2, #lines do
-    local line = lines[i]:gsub(" +$", "")
-    if incomplete(line) then return end
-    if i < #lines and line ~= "" then
-      local plain, pointed = line:gsub("^( *)❯ ", "%1  ")
-      local indent, number, label = plain:match("^( *)(%d+)%. +(.+)$")
-      if number then
-        if not column then
-          if context < (kind == "permission" and 3 or 2) or not above:find("%?$") then return end
-          column = #indent
-        end
-        if #indent ~= column or #number ~= 1 or tonumber(number) ~= #options + 1 then return end
-        if label:find("^%[") or label:find("^☐") or label:find("^☑") then return end
-        pointers = pointers + pointed
-        options[#options + 1] = label
-      elseif pointed ~= 0 then
-        return
-      elseif column then
-        local pad, more = line:match("^( *)(.+)$")
-        if #pad < column + 3 then return end
-        options[#options] = options[#options] .. " " .. more
-      elseif line:gsub("╌", "") ~= "" then
-        if kind == "question" and (line:find("Submit") or line:find("←")) then return end
-        context, above = context + 1, line
-      end
-    end
-  end
-  if pointers ~= 1 or #options < 2 then return end
-  return { text = table.concat(lines, "\n"), options = options }
-end
-
-local function call(a, method, args)
-  args = args or {}
-  args.block_id, args.session_id = a.block_id, a.session_id
-  return rex.block.call(TERMINAL, method, args)
-end
-
-local function eligible(a)
-  return a and a.app == "claude" and a.state == "blocked" and a.session_id and a.block_id
-    and type(a.pid) == "number" and a.pid > 0 and a.updated_at and a.updated_at ~= ""
-    and (a.kind == "permission" or a.kind == "question")
-end
-
-function choices.inspect(a)
-  if not eligible(a) or submitted[a.block_id] == a.updated_at then return end
-  local screen, err = call(a, "format", { trim = true, area = { from = { tag = "active", x = 0, y = 0 } } })
-  if err or not screen or screen.id then return end
-  local result = parse(screen.content, a.kind)
-  if result then
-    result.block_id, result.session_id = a.block_id, a.session_id
-    result.pid, result.updated_at, result.kind = a.pid, a.updated_at, a.kind
-    return result
-  end
-end
-
-local function same_agent(a, choice)
-  if not eligible(a) or type(choice) ~= "table" or type(choice.options) ~= "table" then return false end
-  for _, k in ipairs{ "pid", "session_id", "block_id", "updated_at", "kind" } do
-    if a[k] ~= choice[k] then return false end
-  end
-  local now, err = call(a, "program_status")
-  if err then return false end
-  local root
-  for _, record in ipairs(now and now.records or {}) do
-    if record.id == nil then
-      if root then return false end
-      root = record
-    end
-  end
-  return root and root.app == "claude-code" and root.state == "blocked" and root.kind == a.kind
-    and root.updated_at == a.updated_at and root.owner and root.owner.pid == a.pid
-end
-
-function choices.answer(a, choice, n)
-  if type(n) ~= "number" or n % 1 ~= 0 or n < 1 or n > 9 then return nil, "Invalid choice" end
-  local changed = "Prompt changed or unavailable. Nothing sent"
-  if not same_agent(a, choice) then return nil, changed end
-  local current = choices.inspect(a)
-  if not current or current.text ~= choice.text or not current.options[n]
-    or current.options[n] ~= choice.options[n] then return nil, changed end
-  local label = current.options[n]:lower()
-  if label:find("^type ") or label:find("^other") or label:find("^chat about") then
-    return nil, "Answer this option in the agent pane"
-  end
-
-  -- Reserve this prompt before yielding to input. Even a timeout might mean
-  -- the key reached the program, so never submit it a second time.
-  if submitted[a.block_id] == a.updated_at then return nil, changed end
-  submitted[a.block_id] = a.updated_at
-  local _, err = call(a, "input", { parts = { { key = string.format("%d", n) } } })
-  if err then return nil, "Check the agent pane. Could not confirm the choice: " .. tostring(err) end
+  if type(n) ~= "number" or n % 1 ~= 0 or n < 1 or n > p.count then return nil, "Invalid choice" end
+  p.answer, p.text = n, nil
   return true
 end
 
-return choices
+return M

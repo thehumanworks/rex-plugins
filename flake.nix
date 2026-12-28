@@ -41,13 +41,22 @@
       checks = forEachSupportedSystem (
         { pkgs, ... }:
         {
-          agents = pkgs.runCommand "agents-tests" { nativeBuildInputs = [ pkgs.lua ]; } ''
-            cd ${self}
-            for test in tests/*.lua; do
-              lua "$test"
-            done
-            touch "$out"
-          '';
+          agents =
+            pkgs.runCommand "agents-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.lua
+                  pkgs.python3
+                ];
+              }
+              ''
+                cd ${self}
+                for test in tests/*.lua; do
+                  lua "$test"
+                done
+                python3 -I tests/permission.py
+                touch "$out"
+              '';
         }
       );
 
@@ -61,6 +70,7 @@
               pkgs.gh
               pkgs.micro
               pkgs.lua
+              pkgs.python3
               pkgs.bash
             ];
           };

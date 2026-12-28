@@ -120,12 +120,39 @@ in that thread, review it and clear the old draft before answering.
 Drafts, dismissals and review markers live in memory until the plugin reloads.
 Rex can see the active tab in an attached app, even when another app covers it.
 
-For a supported Claude Code prompt, tap **Choose** or press Ctrl+P, read
-through the entire prompt, then tap or type a number. Rex checks the process,
-status timestamp and prompt again before sending a single key. These checks
-and the key press are separate operations. Answer unrecognized, truncated,
-multi-select and free-text choices in the original pane. Ordinary messages
+### Claude Code approvals
+
+To answer permissions in Rex, install the optional
+[PermissionRequest hook](https://code.claude.com/docs/en/hooks#permissionrequest)
+on the machine running Claude Code. Run this from the checkout with Python 3
+and Rex on your PATH.
+
+```sh
+./install.sh --claude-hook agents
+```
+
+The installer adds a command to `~/.claude/settings.json` and copies the
+script to `~/.claude/hooks/rex-agents.py`. It respects `CLAUDE_CONFIG_DIR`.
+Start a new Claude Code session in Rex to pick up the hook. Ordinary updates
+refresh the script. Uninstalling `agents` removes its hook.
+
+Tap **Choose** or press Ctrl+P, read the full request, then tap or type a
+number. For a tool, choose **Allow once** or **Deny**. For one single-choice
+question, choose the answer. Claude receives the decision from the waiting
+hook. The plugin never types a permission choice into a terminal or changes
+your permission rules. Claude's own rules can still require a local answer.
+
+Each request has its own ID and is tied to the original pane, process and
+blocked status. Answering in Claude, cancelling, reloading Rex or losing the
+hook invalidates the request. The hook stops waiting after 285 seconds.
+Use the original pane if no **Choose** button appears, including for multiple
+questions, multi-select, free text or oversized requests. Ordinary messages
 stay queued while the agent is blocked.
+
+Tool arguments appear in the dashboard, including on any configured remote
+dashboard. The plugin keeps them in memory and out of the message history.
+The hook exits without a decision outside Rex. It runs only while a request
+is pending and needs no background service.
 
 ### Context and notifications
 
@@ -179,11 +206,10 @@ If you uninstall the plugin, remove any setup call you added first.
 
 ### Checks
 
-`nix flake check` runs the Lua regression tests. With Rex 1.1 installed,
-run `tests/dashboard.sh`, `tests/context.sh` and `tests/remote-live.sh` from
-the checkout. They start isolated servers using temporary state and synthetic
-agents. The Claude prompt layout checks adapt
-[rex-wip](https://github.com/asilachev/rex-wip) under its MIT licence.
+`nix flake check` runs the Lua and Python regression tests. With Rex 1.1 and
+Python 3 installed, run `tests/install-hook.sh`, `tests/dashboard.sh`,
+`tests/context.sh` and `tests/remote-live.sh` from the checkout. They use
+temporary settings, isolated servers and synthetic agents.
 
 ## Enter still opens the Viewer
 

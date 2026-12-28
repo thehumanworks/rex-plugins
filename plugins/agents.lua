@@ -411,6 +411,23 @@ local function from_user(ctx)
   fail("only the user can do this, from the Agents or Inbox pane")
 end
 
+-- A hook can announce a request and collect its own answer. Only the
+-- dashboard's user action (or an opted-in control bridge) can decide it.
+rex.action{
+  name = "agents_permission", title = "Agents: Claude Permission Request", category = "Agents",
+  args = { op = "string", request = "string", text = "string?", count = "number?", kind = "string?" },
+  run = function(ctx, args)
+    if not ctx.block_id or not ctx.session_id then return { closed = true } end
+    local app, status = agent_in(ctx.session_id, ctx.block_id)
+    if app ~= "claude" then return { closed = true } end
+    return choices.hook({
+      app = app, pid = status.owner and status.owner.pid,
+      state = status.state, kind = status.kind, updated_at = status.updated_at,
+      block_id = ctx.block_id, session_id = ctx.session_id,
+    }, args)
+  end,
+}
+
 -- Only the two UI blocks may read transcripts or act for the user locally.
 -- The bridge is separately enabled on a trusted destination server.
 local function snapshot(force)
@@ -421,14 +438,12 @@ local function snapshot(force)
   else
     list = agents()
     context.enrich(list, settings, force)
-    for _, a in ipairs(list) do
-      if a.state == "blocked" then a.choice = choices.inspect(a) end
-    end
     recent = { list = list, at = now }
   end
   local messages = load()
   for _, a in ipairs(list) do
     a.waiting = #waiting(messages, a.block_id, a.pid)
+    if a.app == "claude" then a.choice = choices.inspect(a) end
   end
   return { agents = list, messages = messages }
 end
@@ -479,7 +494,7 @@ local function operate(op, payload, pane, session_id)
     local a = by_block(agents(), args.block_id)
     if not a then fail("That agent has gone") end
     if op == "choose" then
-      local ok, err = choices.answer(a, args.choice, args.n)
+      local ok, err = choices.answer(a, args.request, args.n)
       if not ok then fail(err) end
     else
       local client
