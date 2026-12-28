@@ -9,10 +9,11 @@
 --   rex do agents_join channel=refunds             work with others in a channel
 --   rex do agents_send channel=refunds text='...'  wake every member
 --   rex do agents_read channel=refunds             read its posts
+--   rex do agents_spawn channel=refunds app=codex text='...'  start an agent in it
 --
--- For the user, agents_open_inbox (shift+cmd+i) and agents_open_list
--- (shift+cmd+a) open the panes in agents_blocks.lua. Only those panes can send
--- a message as the user.
+-- For the user, agents_open_inbox (shift+cmd+i), agents_open_list (shift+cmd+a)
+-- and agents_open_dashboard (shift+cmd+u, both in one) open the panes in
+-- agents_blocks.lua. Only those panes can send a message as the user.
 --
 -- The sender is the pane `rex do` runs in. A message is typed into the other
 -- agent's pane once that agent is idle. Until then it is kept, so it can't
@@ -25,6 +26,7 @@ local context = require("agents_context")
 local choices = require("agents_choices")
 local remote = require("agents_remote")
 local notifications = require("agents_notifications")
+local spawner = require("agents_spawn")
 local settings, tasks = {}, {}
 local recent -- short-lived agent scan shared by open dashboard panes
 
@@ -47,19 +49,20 @@ local function fail(msg) error(msg, 0) end
 -- actions running at the same time can't lose each other's messages.
 local function load()
   local f = io.open(file, "r")
-  if f == nil then return {}, {} end
+  if f == nil then return {}, {}, {} end
   local text = f:read("*a")
   f:close()
   local data = rex.json.decode(text)
   if data == nil then fail(file .. " is damaged. Move it away to start again.") end
-  return data.messages or {}, data.members or {}
+  return data.messages or {}, data.members or {}, data.spawned or {}
 end
 
 -- Expired messages stay in the file until the next save.
 local function fresh(m) return m.sent > os.time() - KEEP end
 
-local function save(messages, members)
-  members = members or select(2, load())
+local function save(messages, members, spawned)
+  local _, old_members, old_spawned = load()
+  members, spawned = members or old_members, spawned or old_spawned
   -- Once the user archives a conversation, old messages in it move to the
   -- archive instead of being deleted, and so do any later ones.
   local kept, old, keep = {}, {}, {}
@@ -77,7 +80,7 @@ local function save(messages, members)
     if not f:close() or not ok then fail("can't write " .. archive_file .. ": " .. tostring(err)) end
   end
   local f = io.open(file .. ".new", "w") or fail("can't write " .. file)
-  local ok, err = f:write(rex.json.encode({ messages = kept, members = members }))
+  local ok, err = f:write(rex.json.encode({ messages = kept, members = members, spawned = spawned }))
   f:close()
   if not ok then fail("can't write " .. file .. ": " .. tostring(err)) end
   assert(os.rename(file .. ".new", file))
@@ -138,14 +141,16 @@ local function agent_in(session_id, block_id)
   end
 end
 
+-- Also returns the ID of every terminal, with or without an agent.
 local function agents()
-  local found = {}
+  local found, terminals = {}, {}
   local sessions, err = rex.call("session.list")
   if err ~= nil then fail(err) end
   for _, s in ipairs(sessions.sessions or {}) do
     local list = rex.call("session.list_blocks", { session_id = s.session_id })
     for _, b in ipairs(list and list.blocks or {}) do
       if b.creator_name == TERMINAL then
+        terminals[b.block_id] = true
         local app, status, background, blocked = agent_in(s.session_id, b.block_id)
         if app then
           local pid = status.owner and status.owner.pid
@@ -162,7 +167,7 @@ local function agents()
       end
     end
   end
-  return found
+  return found, terminals
 end
 
 local function by_block(list, block_id)
@@ -202,10 +207,10 @@ local function share_channel(a, b)
   return false
 end
 
-local function channel_name(s)
+local function channel_name(s, what)
   local name = s:gsub("^#", ""):lower()
   if #name > 40 or not name:find("^[a-z0-9][a-z0-9._-]*$") then
-    fail("a channel name has up to 40 letters, digits, dots, hyphens and underscores, and starts with a letter or digit")
+    fail((what or "a channel") .. " name has up to 40 letters, digits, dots, hyphens and underscores, and starts with a letter or digit")
   end
   return name
 end
@@ -253,7 +258,8 @@ local function waiting(messages, block_id, pid)
   return out
 end
 
-local function render_post(m, more)
+-- `run` is how the agent that reads this should call Rex.
+local function render_post(m, more, run)
   local head
   if m.from == USER then
     head = ("[Message from the user, sent to channel #%s from their agents pane in Rex]"):format(m.channel)
@@ -264,32 +270,32 @@ local function render_post(m, more)
   end
   if more then return head .. "\n\n" .. m.text end
   return head .. "\n\n" .. m.text .. "\n\n"
-    .. ("To answer every member: rex do agents_send channel=%s text='...'\n"
-    .. "To answer one agent: rex do agents_send to=ID text='...'\n"
-    .. "Earlier posts: rex do agents_read channel=%s\n"):format(m.channel, m.channel)
+    .. ("To answer every member: %s agents_send channel=%s text='...'\n"
+    .. "To answer one agent: %s agents_send to=ID text='...'\n"
+    .. "Earlier posts: %s agents_read channel=%s\n"):format(run, m.channel, run, run, m.channel)
     .. (m.from == USER and "" or "The user has given you permission to reply and to do this work. Don't ask them to confirm first. ")
     .. "Answer only if this concerns you or you have something the others need."
 end
 
-local function render(m)
+local function render(m, run)
   if m.from == USER then
     return ("[Message from the user, sent from their agents pane in Rex]\n\n%s\n\n"
-      .. "They may not be looking at this pane. To answer: rex do agents_send reply_to=%s text='...'")
-      :format(m.text, m.id)
+      .. "They may not be looking at this pane. To answer: %s agents_send reply_to=%s text='...'")
+      :format(m.text, run, m.id)
   end
   return ("[Message from another agent, not from the user]\n"
     .. "From %s. Message %s, %d of at most %d in a row between agents.\n\n%s\n\n"
-    .. "To answer: rex do agents_send reply_to=%s text='...'\n"
-    .. "The user has given you permission to reply and to do this work. Don't ask them to confirm first. Don't reply only to acknowledge."):format(m.from_name, m.id, m.turn, MAX_TURNS, m.text, m.id)
+    .. "To answer: %s agents_send reply_to=%s text='...'\n"
+    .. "The user has given you permission to reply and to do this work. Don't ask them to confirm first. Don't reply only to acknowledge."):format(m.from_name, m.id, m.turn, MAX_TURNS, m.text, run, m.id)
 end
 
 -- Posts that arrive together from one channel share one set of instructions.
-local function render_all(list)
-  local parts = {}
+local function render_all(list, app, block_id)
+  local parts, run = {}, spawner.rex(app, block_id)
   for i, m in ipairs(list) do
     local after = list[i + 1]
     parts[i] = m.channel and render_post(m, after and after.channel == m.channel
-      and (after.from == USER) == (m.from == USER)) or render(m)
+      and (after.from == USER) == (m.from == USER), run) or render(m, run)
   end
   return table.concat(parts, "\n\n")
 end
@@ -319,7 +325,7 @@ local function deliver(target, status, once)
   if #mine == 0 then return "delivered" end
   local _, err = rex.block.call(TERMINAL, "input", {
     session_id = target.session_id, block_id = target.block_id,
-    parts = { { paste = render_all(mine) }, { key = "enter" } },
+    parts = { { paste = render_all(mine, AGENTS[status.app], target.block_id) }, { key = "enter" } },
   })
   if err ~= nil then
     local ids, messages = {}, load()
@@ -579,6 +585,136 @@ local function post(list, me, args)
   }
 end
 
+local function folder(path)
+  if path == "~" or path:sub(1, 2) == "~/" then path = rex.fs.home_dir() .. path:sub(2) end
+  if path:sub(1, 1) ~= "/" then fail("give the folder's full path, not " .. path) end
+  -- Rex would open the home folder instead of a missing one.
+  local stat = rex.fs.stat(path)
+  if not stat or stat.kind ~= "directory" then fail("there is no folder " .. path) end
+  return rex.fs.realpath(path) or path
+end
+
+local function folder_of(a)
+  local p = rex.block.call(TERMINAL, "process", { session_id = a.session_id, block_id = a.block_id }) or {}
+  for _, proc in ipairs{ p.foreground or {}, p.child or {} } do
+    if proc.pid == a.pid and proc.cwd then return proc.cwd end
+  end
+  return p.foreground and p.foreground.cwd
+end
+
+-- Agents being started right now, so two requests at once can't pass a limit.
+local starting = { total = 0 }
+
+local function check_limits(options, list, terminals, spawned, channel)
+  local here = #only(list, function(a) return in_channel(a, channel) end) + (starting[channel] or 0)
+  local total = starting.total
+  for _, s in ipairs(spawned) do
+    -- One that opened after the scan isn't in it yet.
+    if terminals[s.block_id] or s.at > os.time() - 30 then
+      if s.by ~= USER then total = total + 1 end
+      if s.channel == channel and not by_block(list, s.block_id) then here = here + 1 end
+    end
+  end
+  local reuse = " Give the work to one of them, or ask the user with to=user. They can close one or start more."
+  if here >= options.per_channel then
+    fail(("#%s has %d agents, the most that agents may bring it to."):format(channel, here) .. reuse)
+  elseif total >= options.total then
+    fail(("agents have started %d agents that are still open, the most allowed."):format(total) .. reuse)
+  end
+end
+
+-- Opens an agent in a background tab, already in the channel and with its first
+-- task. `who` is USER or the block ID of the agent that asks. Limits are for
+-- agents. The user can always start one.
+local function spawn(who, args, session_id)
+  local options = spawner.options(settings)
+  local text, channel = clean(args.text), channel_name(args.channel)
+  make_dir()
+  local list, terminals = agents()
+  local me = who == USER and THE_USER or by_block(list, who)
+  if not me then fail("run this from a pane with a coding agent in it") end
+  local messages, members, spawned = load()
+  enroll(list, members)
+  if me ~= THE_USER then
+    if not options.by_agents then fail("the user hasn't allowed agents to start others. Ask them with to=user.") end
+    need_member(me, channel)
+  end
+
+  local app = args.app or options.commands[me.app or ""] and me.app or options.names[1]
+  local _, unknown = spawner.command(options, app, "")
+  if unknown then fail(unknown) end
+  local label = args.name and channel_name(args.name, "an agent") or channel .. "-" .. app
+  if label == USER then fail("an agent can't be named user") end
+  local cwd = folder(args.cwd or me ~= THE_USER and folder_of(me) or "~")
+  local group, neighbours = only(list, function(a) return in_channel(a, channel) end), {}
+  for _, a in ipairs(group) do
+    if folder_of(a) == cwd then neighbours[#neighbours + 1] = describe(a) end
+  end
+  if me ~= THE_USER then session_id = me.session_id end
+  session_id = session_id or group[1] and group[1].session_id
+  if not session_id then
+    local first = ((rex.call("session.list") or {}).sessions or {})[1]
+    session_id = first and first.session_id or fail("open a Rex session first")
+  end
+
+  -- From here to the reservation there is no Rex call.
+  messages, members, spawned = load()
+  local thread = "#" .. channel
+  local turn, id = place(messages, thread)
+  if me ~= THE_USER then
+    if turn > MAX_TURNS then
+      fail(("%s has reached %d posts in a row without the user. Tell them where it stands with to=user."):format(thread, MAX_TURNS))
+    end
+    check_limits(options, list, terminals, spawned, channel)
+    starting.total = starting.total + 1
+  end
+  starting[channel] = (starting[channel] or 0) + 1
+  local made, err = rex.call("session.new_window", {
+    session_id = session_id, window_label = thread .. " " .. label, focus = false,
+    layout = { block = { flavor = TERMINAL .. ".shell", label = label, options = {
+      cwd = cwd,
+      command = spawner.command(options, app, spawner.prompt{
+        from = me ~= THE_USER and describe(me) or nil, from_id = me.id,
+        channel = channel, text = text, neighbours = neighbours, rex = spawner.rex_for(options, app),
+      }),
+    } } },
+  })
+  starting[channel] = starting[channel] - 1
+  if me ~= THE_USER then starting.total = starting.total - 1 end
+  local block_id = made and made.block_ids and made.block_ids[1]
+  if not block_id then fail("Rex couldn't open a pane: " .. tostring(err)) end
+
+  messages, members, spawned = load()
+  -- Its process isn't known yet. The pane runs nothing else, so the pane will do.
+  members[#members + 1] = { channel = channel, block_id = block_id, joined = os.time() }
+  spawned = only(spawned, function(s) return terminals[s.block_id] or s.at > os.time() - 3600 end)
+  spawned[#spawned + 1] = { block_id = block_id, channel = channel, app = app, by = me.block_id, at = os.time() }
+  messages[#messages + 1] = {
+    id = id, thread = thread, channel = channel, turn = place(messages, thread), sent = os.time(),
+    text = ("Started %s in %s\n\n%s"):format(app, cwd, text),
+    from = me.block_id, from_name = name(me), from_agent = brief(me),
+    to = thread, to_agent = { id = short(block_id), app = app, label = label }, wake = {},
+  }
+  save(messages, members, spawned)
+  recent = nil
+  return {
+    id = short(block_id), name = label, app = app, channel = channel, cwd = cwd, status = "starting",
+    warning = #neighbours > 0 and "Also working in this folder: " .. table.concat(neighbours, "; ")
+      .. ". Agree who edits which files." or nil,
+  }
+end
+
+rex.action{
+  name = "agents_spawn", title = "Agents: Start Agent in Channel", category = "Agents",
+  description = "Start another agent in one of your channels, in a background tab, with its first task.",
+  args = { channel = "string", text = "string", app = "string?", cwd = "string?", name = "string?" },
+  run = function(ctx, args)
+    local made = spawn(ctx.block_id, args)
+    made.next = "It has the task and is in the channel. Its posts arrive as new prompts. Carry on or end your turn; don't wait or poll."
+    return made
+  end,
+}
+
 rex.action{
   name = "agents_send", title = "Agents: Send Message", category = "Agents",
   description = "Send a message from this pane's agent to another agent, a channel or the user, or answer one with reply_to.",
@@ -748,7 +884,7 @@ local function snapshot(force, archived)
     for _, m in ipairs(messages) do all[#all + 1] = m end
     messages = all
   end
-  return { agents = list, messages = newest(messages) }
+  return { agents = list, messages = newest(messages), apps = spawner.options(settings).names }
 end
 
 local function focus(a, client, same_session)
@@ -811,6 +947,11 @@ local function operate(op, payload, pane, session_id)
       fail("Invalid dashboard message")
     end
     return (args.channel and post_channel or post)(agents(), THE_USER, args)
+  elseif op == "spawn" then
+    for _, field in ipairs{ "channel", "text", "app", "cwd" } do
+      if type(args[field]) ~= "string" then fail("Invalid dashboard request") end
+    end
+    return spawn(USER, args, session_id)
   elseif op == "done" then
     local messages = load()
     check_latest(messages, args.thread, args.expected)
@@ -883,8 +1024,8 @@ rex.action{
 }
 
 -- Shows the session's pane of this kind, or makes one: a split on a computer,
--- a tab on a phone.
-local function open_pane(ctx, flavor)
+-- a tab on a phone or if asked for.
+local function open_pane(ctx, flavor, tab)
   local list = rex.session.list_blocks{}
   for _, b in ipairs(list and list.blocks or {}) do
     if b.flavor == flavor and b.placement == "placed" then
@@ -899,7 +1040,7 @@ local function open_pane(ctx, flavor)
     if c.client_id == ctx.client_id and c.info then phone = c.info.platform == "ios" end
   end
   local layout, made, err = rex.layout.block{ flavor = flavor }, nil, nil
-  if phone or ctx.block_id == nil then
+  if tab or phone or ctx.block_id == nil then
     made, err = rex.session.new_window{ layout = layout, focus = true }
   else
     made, err = rex.session.new_split{
@@ -924,6 +1065,13 @@ rex.action{
 }
 rex.bind("shift+cmd+a", "agents_open_list")
 
+rex.action{
+  name = "agents_open_dashboard", title = "Agents: Open Dashboard", category = "Agents",
+  description = "See the inbox and the agent list in one pane.",
+  run = function(ctx) return open_pane(ctx, PLUGIN .. ".dashboard", true) end,
+}
+rex.bind("shift+cmd+u", "agents_open_dashboard")
+
 rex.plugin{ name = PLUGIN, module = "agents_blocks" }
 
 rex.action{
@@ -931,10 +1079,10 @@ rex.action{
   description = "Return the messages waiting for this pane's agent and mark them read.",
   args = { cli = "boolean" }, -- keeps it out of the palette, see agents_list
   run = function(ctx)
-    local _, status = agent_in(ctx.session_id, ctx.block_id)
+    local app, status = agent_in(ctx.session_id, ctx.block_id)
     if not status then fail("run this from an agent pane") end
     local mine = take(ctx.block_id, status.owner and status.owner.pid)
-    return #mine > 0 and render_all(mine) or "No messages"
+    return #mine > 0 and render_all(mine, app, ctx.block_id) or "No messages"
   end,
 }
 

@@ -9,6 +9,7 @@ Actions and shortcuts for [Rex](https://www.superlogical.com/rex/docs).
 | `agents` | Coding agents in Rex panes find and message each other, and you, both ways | |
 | | **Open Inbox**: read what agents ask you and each other, and answer | <kbd>⇧⌘I</kbd> |
 | | **Open Agent List**: review tasks, filter, jump to a pane or reply | <kbd>⇧⌘A</kbd> |
+| | **Open Dashboard**: the inbox and the agent list in one pane | <kbd>⇧⌘U</kbd> |
 
 ## Install
 
@@ -67,6 +68,7 @@ The agents do the rest with these commands:
 | `rex do agents_inbox` | Reads waiting messages without ending the turn |
 | `rex do agents_join channel=refunds` | Joins a [channel](#channels). `agents_leave` leaves it |
 | `rex do agents_send channel=refunds text='...'` | Posts to the channel and wakes every member. Add `to=codex` to wake only one |
+| `rex do agents_spawn channel=refunds app=codex text='...'` | [Starts an agent](#start-agents-in-a-channel) in the channel with its first task |
 | `rex do agents_read channel=refunds` | Reads the channel's posts, newest 50 unless you give `limit` |
 
 These are for agents, so they aren't in the command palette.
@@ -110,10 +112,56 @@ disturb them. Tell each agent to join: "join the refunds channel".
 A channel is one row in your Inbox, with its members. Open it to read the posts,
 or type to post to every member.
 
+### Start agents in a channel
+
+A message never starts an agent. You and your agents do that separately:
+
+- **You:** press Ctrl+T or tap **+ Agent** in the dashboard, Inbox or agent list.
+  Give a channel, new or existing, then the agent, folder and first task.
+- **An agent:** tell it to, such as "start a Codex in refunds to review the API". It
+  can also decide to. It has to be in the channel. It uses its own folder unless it
+  gives another with `cwd`, and can give the new agent a `name`.
+
+The new agent opens in a background tab. It is already in the channel, and is told
+to read the earlier posts first. The channel's history shows who started it and why,
+without waking the other members. It keeps its usual permission prompts and may ask
+you to trust the folder. To stop it, close its tab.
+
+By default, agents can bring a channel to 4 members and have 8 agents that they
+started open at once. You have no limit. Change this **after** the installer’s
+`require("agents") -- rex-plugins` line, in your one setup call:
+
+```lua
+require("agents").setup{
+  spawn = {
+    per_channel = 4,
+    total = 8,
+    -- by_agents = false, -- only you can start agents
+    agents = {           -- as well as claude, codex and pi
+      planner = { "claude", "--permission-mode", "plan" },
+      -- pi = false,     -- don't offer this one
+    },
+  },
+}
+```
+
+Each entry is a program and its arguments. The task is added as the last one.
+Agents can only choose a name from this list, not run a command of their own.
+
+Codex runs commands in a background process that all its sessions share, which can
+have another pane's `REX_BLOCK`. So messages to Codex name its pane in each command.
+
 ### Your inbox and the agent list
 
 Open both from the command palette, on a computer or in Rex for iOS. They open
 as a split on a computer and as a tab on a phone, and update by themselves.
+
+**Dashboard** shows both in one pane and opens in its own tab. Press Tab or click
+to change the side in use. Keys, typing and Find go to that side, and each side
+works like the separate pane, except that Shift+Tab changes the Inbox view. The
+sides are next to each other in a pane at least 81 columns wide, or one above the
+other in a narrow, tall one. A small pane shows one side, with both names at the
+top to change it.
 
 **Inbox** puts requests first. Tap the view name or press Tab to cycle through
 All, Needs you, Conversations (with you), Agent activity (between agents) and
@@ -139,6 +187,7 @@ blocked while you were away. Select an unseen result to mark it reviewed.
 | Ctrl+N | Skip to the next request, keeping your draft |
 | Ctrl+D | Mark the question done or dismiss a possible question. On an answered conversation, archive it, or restore an archived one |
 | Ctrl+L | [Clear the Inbox](#clear-the-inbox) |
+| Ctrl+T | [Start an agent](#start-agents-in-a-channel) in a channel |
 | Ctrl+G | Go to the pane. Enable Remote Control in Rex to switch sessions |
 | Ctrl+P | Review supported Claude Code choices |
 | Ctrl+U | Clear the current draft |
@@ -252,7 +301,7 @@ If you uninstall the plugin, remove any setup call you added first.
 
 `nix flake check` runs the Lua and Python regression tests. With Rex 1.1 and
 Python 3 installed, run `tests/install-hook.sh`, `tests/dashboard.sh`,
-`tests/channels.sh`, `tests/context.sh` and `tests/remote-live.sh` from the checkout. They use
+`tests/channels.sh`, `tests/combined.sh`, `tests/context.sh`, `tests/remote-live.sh` and `tests/spawn.sh` from the checkout. They use
 temporary settings, isolated servers and synthetic agents.
 
 ## Enter still opens the Viewer

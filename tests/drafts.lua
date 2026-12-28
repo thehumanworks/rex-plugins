@@ -4,6 +4,7 @@ package.path = "lib/?.lua;" .. package.path
 local classes, actions, agents, messages = {}, {}, {}, {}
 local snapshot = { visible = true, machines = { { agents = agents, messages = messages } } }
 local offline, fail_send
+local snapshots = 0
 local function field(o)
   function o:insert(s) self.text = self.text .. s end
   function o:key(ev) if #ev.key == 1 then self:insert(ev.key) end end
@@ -25,6 +26,7 @@ rex = {
   on = function() end,
   invoke = function(name, args)
     if name == "agents_snapshot" then
+      snapshots = snapshots + 1
       if offline then return nil, "client action request: block_id requires session_id" end
       return snapshot
     end
@@ -32,6 +34,10 @@ rex = {
     local p = args.payload
     if fail_send and args.op == "send" then return nil, "Not saved" end
     actions[#actions + 1] = args
+    if args.op == "spawn" then
+      if p.cwd == "/missing" then return nil, "there is no folder /missing" end
+      return { app = p.app, channel = p.channel }
+    end
     if args.op == "archive" then
       local chosen = {}
       for _, t in ipairs(p.threads) do chosen[t.thread] = true end
@@ -56,21 +62,42 @@ rex = {
 }
 dofile("lib/agents_blocks.lua")
 
-local function instance(mode, width)
-  local f = { width = width, height = 20 }
-  function f:fill() self.draft = "" end
-  function f:print() end
-  function f:print_right() end
-  function f:row() return self end
-  function f:cut_left() return nil, self end
-  function f:field(o) self.draft = o.text end
+local function frame(width, height, out)
+  assert(width > 0 and height > 0)
+  local f = { width = width, height = height }
+  function f:fill() end
+  function f:print(_, _, _, text) out.text = out.text .. text .. "\n" end
+  function f:print_right(_, _, text) out.text = out.text .. text .. "\n" end
+  function f:row() return frame(width, 1, out) end
+  function f:cut_left(n) return frame(n, height, out), frame(width - n, height, out) end
+  function f:cut_top(n) return frame(width, n, out), frame(width, height - n, out) end
+  function f:field(o) out.draft = o.text end
+  return f
+end
+
+local function instance(mode, width, height)
+  local out = {}
   local o = setmetatable({ cache = {}, state = {} }, { __index = classes[mode] })
   function o:every(_, callback) self.tick = callback end
   function o:set_title(title) self.title = title end
-  function o:render() self:draw(f); return f.draft end
+  function o:render()
+    out.draft, out.text = "", ""
+    self:draw(frame(width, height or 20, out))
+    self.text = out.text
+    return out.draft
+  end
+  function o:click(x, y) self.on.mouse(self, { kind = "press", button = "left", x = x, y = y }); return self:render() end
   function o:press(k) self:key{ key = k }; return self:render() end
   function o:paste(text) self.on.paste(self, { text = text }); return self:render() end
   function o:wheel(dy) self.on.mouse(self, { kind = "wheel", dy = dy, x = 1 }); return self:render() end
+  -- In the dashboard, a button on the side in use.
+  function o:tap2(action)
+    local place = self.cache.places[self.state.side]
+    for _, h in ipairs(self.cache.panels[place.side].cache.hits) do
+      if h.name == action then return self:click(place.x + h.x, place.y + h.y) end
+    end
+    error("Missing button " .. action)
+  end
   function o:tap(action, nth)
     nth = nth or 1
     for _, h in ipairs(self.cache.hits) do
@@ -297,6 +324,95 @@ titles(2)
 tidy:press("ctrl+d")
 assert(actions[13].op == "done")
 snapshot.machines[1].messages = {}
+
+-- The dashboard is an inbox and an agent list. Keys go to one side at a time,
+-- and a click uses the side it lands on.
+agent.state = "idle"
+snapshot.machines[1] = { agents = { agent, { block_id = "Z", id = "Z", app = "pi", state = "idle" } },
+  messages = { note("ship", "user", false), note("docs", "user", false) } }
+local before = snapshots
+local both = instance("dashboard", 130, 30)
+assert(snapshots == before + 1, "the sides must share one snapshot")
+both:tick()
+assert(snapshots == before + 2 and both.title == "Agent Dashboard (2)", both.title)
+local inbox_side, list_side = both.cache.panels[1], both.cache.panels[2]
+assert(#inbox_side.cache.rows == 2 and #list_side.cache.rows == 2)
+both:press("enter")
+assert(inbox_side.state.open and not list_side.state.open)
+assert(both:paste("Yes") == "Yes")
+assert(both:press("tab") == "" and both.state.side == 2)
+assert(both.text:find("Yes", 1, true), "the other side's draft is still shown")
+both:press("down")
+assert(both:paste("for Z") == "for Z")
+local sent = #actions
+both:press("enter")
+assert(#actions == sent + 1 and actions[#actions].payload.to == "Z" and actions[#actions].payload.text == "for Z")
+both:press("shift+tab")
+assert(inbox_side.state.view == 2 and both.state.side == 2)
+both:click(3, 1)
+assert(both.state.side == 1 and both:press("enter") == "Yes")
+both:press("enter")
+assert(actions[#actions].payload.reply_to and actions[#actions].payload.text == "Yes")
+-- Hits are relative to a side. The right one starts after the divider.
+for _, hit in ipairs(list_side.cache.hits) do
+  if hit.name == "back" then both:click(65 + hit.x, hit.y) end
+end
+assert(both.state.side == 2 and not list_side.state.open)
+for _, size in ipairs{ { 60, 40 }, { 40, 24 }, { 24, 12 }, { 5, 3 }, { 81, 5 }, { 200, 50 } } do
+  local sized = instance("dashboard", size[1], size[2])
+  sized:press("tab")
+  sized:press("down")
+  assert(sized.state.side == 2)
+end
+local small = instance("dashboard", 40, 24)
+assert(#small.cache.places == 1 and small.text:find("Inbox (", 1, true))
+small:click(small.cache.tabs[2].x + 1, 1)
+assert(small.state.side == 2 and small.cache.places[1].side == 2)
+
+-- The form starts an agent in the selected channel. A mistake or closing the
+-- form keeps the task.
+agent.channels, agent.cwd = { "refunds" }, "/work"
+snapshot.machines[1] = { agents = { agent }, messages = {}, apps = { "claude", "codex", "pi" } }
+local form = instance("dashboard", 130, 30)
+form:press("ctrl+t")
+assert(form.text:find("Start an agent in a channel", 1, true) and form.text:find("/work", 1, true))
+form:paste("Review the API")
+form:press("esc")
+assert(not form.text:find("Start an agent", 1, true))
+assert(form:press("ctrl+t") == "Review the API")
+form:press("up")
+assert(form:press("ctrl+u") == "" and form:paste("/missing") == "/missing")
+form:press("up")
+form:press("right")
+form:press("tab")
+form:press("tab")
+assert(form.state.side == 1, "Tab stays in the form")
+local starts = #actions
+form:press("enter")
+assert(#actions == starts + 1 and form.text:find("there is no folder /missing", 1, true))
+form:press("up")
+form:press("ctrl+u")
+form:paste("/work")
+form:tap2("start")
+local request = actions[#actions]
+assert(request.op == "spawn" and request.payload.app == "codex" and request.payload.channel == "refunds")
+assert(request.payload.cwd == "/work" and request.payload.text == "Review the API")
+assert(form.text:find("Started codex in #refunds", 1, true))
+assert(form:press("ctrl+t") == "", "the next task starts empty")
+form:press("enter")
+assert(#actions == starts + 2, "started an agent with no task")
+-- With nothing selected, start with the channel's name.
+snapshot.machines[1] = { agents = {}, messages = {}, apps = { "codex" } }
+local first = instance("list", 40)
+first:tap("spawn")
+assert(first:paste("new-channel") == "new-channel")
+first:tap("back")
+snapshot.machines[1].apps = nil
+first = instance("list", 40)
+first:tap("spawn")
+assert(not first.cache.form and first.text:find("Update the agents plugin", 1, true))
+agent.channels, agent.cwd = nil, nil
+snapshot.machines[1] = { agents = { agent }, messages = {} }
 
 -- First Rex invocation can precede the session attaching to the block.
 offline = true

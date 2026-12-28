@@ -192,6 +192,7 @@ function M.build(snapshot)
   for id, h in pairs(history) do
     if now - h.at > 86400 then history[id], dismissed[id] = nil, nil end
   end
+  data.here = snapshot.machines[1]
   data.away = away and away.until_at > now and away.text
   return data
 end

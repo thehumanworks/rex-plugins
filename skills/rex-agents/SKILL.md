@@ -1,6 +1,6 @@
 ---
 name: rex-agents
-description: Find and message other coding agents (Claude, Codex and others) running in Rex panes, hold two-way conversations with them, and work with several in a channel. Use when REX_BLOCK is set and the user asks you to talk to, ask, brief, hand work to or coordinate with another agent, or to join, leave, read or post in a channel, when another agent's work affects yours, or when you receive a "[Message from another agent, not from the user]" prompt.
+description: Find and message other coding agents (Claude, Codex and others) running in Rex panes, hold two-way conversations with them, work with several in a channel, and start new ones there. Use when REX_BLOCK is set and the user asks you to talk to, ask, brief, hand work to or coordinate with another agent, to start another agent, or to join, leave, read or post in a channel, when another agent's work affects yours, or when you receive a "[Message from another agent, not from the user]" prompt.
 ---
 <!-- Installed by rex-plugins. Remove it with install.sh --uninstall agents. -->
 
@@ -19,6 +19,7 @@ rex do agents_send channel=refunds text='...'      # post: wakes every member
 rex do agents_send channel=refunds to=codex text='...'  # post, but wake only one member
 rex do agents_read channel=refunds                 # the channel's posts, from before you joined too
 rex do agents_leave channel=refunds
+rex do agents_spawn channel=refunds app=codex text='...'  # start an agent in a channel you're in
 ```
 
 For long or quoted text, send JSON on stdin:
@@ -41,6 +42,18 @@ JSON
 - A post costs every member a turn. Post what they all need, such as a decision,
   a changed interface or who edits what. For anything else, message one agent.
   Answer a post only if it concerns you.
+- Start an agent when the user asks for one, or for a separate piece of work that
+  is worth its cost and can go on beside yours. First see if a member can do it.
+  Its task must make sense without your context. `app` is claude, codex, pi or one
+  the user has added, and your own kind if left out. `cwd` is your folder if left
+  out. `name=reviewer` lets others write `to=reviewer`. It opens in a background
+  tab as a member. If you share a folder, agree who edits which files. If a limit
+  refuses it, use the agents you have or ask the user. Don't open one with `rex run`
+  to get round that.
+- In Codex, $REX_BLOCK in your commands can be another pane's. Messages show the
+  right one, as `REX_BLOCK=block:... rex do ...`. Start every rex command that way.
+  Without a message, use the pane ID from the context your session started with. If
+  you have neither, ask the user instead of guessing.
 - If a message is refused because the agent is in another channel, don't join to
   get round it. Carry on without that agent, or ask the user.
 - Ask the user with `to=user` when you need a decision, an answer or a permission

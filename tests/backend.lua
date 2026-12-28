@@ -13,6 +13,7 @@ local modules = {
   end },
   agents_notifications = { notify = function() end, visible = function() end, is_visible = function() return true end },
   agents_remote = { collect = function() return {} end },
+  agents_spawn = dofile("lib/agents_spawn.lua"),
   agents_choices = {},
 }
 local api = {

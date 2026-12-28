@@ -80,7 +80,7 @@ local function list(self, f, y, width, height)
     end
     f:print(1, y, r == c.current and bold or normal, r == c.current and "▌" or " ")
     f:print(2, y, color, mark)
-    f:print(4, y, r == c.current and active or normal, cut(title, room))
+    f:print(4, y, r == c.current and (c.aside and bold or active) or normal, cut(title, room))
     f:print(width - rex.text.width(label), y, color, label)
     if step == 2 then
       f:print(1, y + 1, bold, r == c.current and "▌" or " ")
@@ -181,6 +181,7 @@ local function detail(self, f, x, y, width, height, field, changed)
     local _, line = f:row(y + body + 1):cut_left(x + 1)
     if field.text == "" then line:print(1, 1, dim, cut(r.channel and "Post to every member"
       or (r.thread or r.pending) and "Type your reply" or "Type a message", width - 2))
+    elseif c.aside then line:print(1, 1, normal, cut(field.text, width - 2)) -- no cursor
     else line:field(field) end
   end
   if not c.wide then bar("Back", "back") end
@@ -190,7 +191,53 @@ local function detail(self, f, x, y, width, height, field, changed)
   if r.waiting or r.pending or r.hint then bar(r.hint and "Dismiss" or "Done", "done")
   elseif r.thread and r.last and not r.stored then bar(r.archived and "Restore" or "Archive", "done") end
   if r.need then bar("Skip", "skip") end
+  if r.channel and not c.wide then bar("+ Agent", "spawn") end
   if r.agent then bar(width < 38 and "Go" or "Go to pane", "go") end
+end
+
+function M.divider(f)
+  local line = f.width == 1 and "│" or ("─"):rep(f.width)
+  for y = 1, f.height do f:print(1, y, dim, line) end
+end
+
+local function form(self, f, y)
+  local c = self.cache
+  local o, w = c.form, f.width - 9
+  f:print(1, y, bold, cut(join(o.machine.host, "Start an agent in a channel"), f.width))
+  for i, label in ipairs{ "Channel", "Agent", "Folder", "Task" } do
+    local on, row = i == o.at and not c.aside, y + i
+    f:print(1, row, i == o.at and blue or dim, label)
+    if i == 2 then f:print(10, row, on and active or normal, cut("‹ " .. o.apps[o.app] .. " ›", w))
+    else
+      local _, line = f:row(row):cut_left(9)
+      if on then line:field(o[i])
+      elseif o[i].text ~= "" then line:print(1, 1, normal, cut(o[i].text, w))
+      else line:print(1, 1, dim, cut(i == 1 and "a new or existing name" or i == 4 and "what it should do first" or "", w)) end
+    end
+    hit(self, 1, row, f.width, 1, "field", i)
+  end
+  if o.problem then
+    for i, line in ipairs(rex.text.wrap(o.problem, f.width)) do
+      if y + 4 + i < f.height then f:print(1, y + 4 + i, bad, line) end
+    end
+  end
+  local bar = buttons(self, f, 1, f.height, f.width, 1)
+  bar(o.busy and "Starting…" or "Start", "start")
+  bar("Cancel", "back")
+end
+
+-- Returns where each tab is, in order.
+function M.tabs(f, side, data)
+  local out, x = {}, 1
+  f:fill(normal)
+  for i, name in ipairs{ "Inbox", "Agents" } do
+    local n = data and (i == 1 and data.waiting or i == 2 and data.need) or 0
+    local label = " " .. name .. (n > 0 and " (" .. n .. ")" or "") .. " "
+    f:print(x, 1, i == side and active or dim, label)
+    out[i] = { x = x, w = #label }
+    x = x + #label + 1
+  end
+  return out
 end
 
 function M.draw(self, f, field, changed)
@@ -210,7 +257,7 @@ function M.draw(self, f, field, changed)
       if rex.text.width(join(note, item)) <= f.width - 8 then note = join(note, item) end
     end
   end
-  f:print(1, 1, bold, title)
+  f:print(1, 1, c.aside and dim or c.other and active or bold, c.other and " " .. title .. " " or title)
   f:print_right(1, ask, cut(note, f.width - 8))
   local y = 2
   if not c.finding and c.notice and c.notice.until_at > rex.time.monotonic() then
@@ -220,8 +267,9 @@ function M.draw(self, f, field, changed)
     local _, line = f:row(y):cut_left(5)
     if c.finding then line:field(c.search) else line:print(1, 1, dim, cut(c.search.text, line.width)) end
   else
-    local hint = ""
-    for _, entry in ipairs{ inbox and "Ctrl+F find · Ctrl+L clear" or "Ctrl+F find", "Ctrl+K compact", "Ctrl+N next", "Ctrl+G go", "Ctrl+P choose" } do
+    local hint = c.aside and "Tab or click to use this side" or c.form and "Tab next field · Enter start · Esc cancel"
+      or c.other and "Tab " .. c.other or ""
+    for _, entry in ipairs((c.aside or c.form) and {} or { inbox and "Ctrl+F find · Ctrl+L clear" or "Ctrl+F find", "Ctrl+T start agent", "Ctrl+K compact", "Ctrl+N next", "Ctrl+G go", "Ctrl+P choose" }) do
       local longer = hint == "" and entry or join(hint, entry)
       if rex.text.width(longer) > f.width then break end
       hint = longer
@@ -233,6 +281,7 @@ function M.draw(self, f, field, changed)
     f:print(1, y, dim, cut(join("Local", table.concat(d.hosts, "  ")), f.width))
     y = y + 1
   end
+  if c.form then return form(self, f, y) end
   local height = f.height - y + 1
   c.split = c.wide and math.floor(f.width * .41) or f.width
   if c.wide or not s.open then
@@ -240,6 +289,7 @@ function M.draw(self, f, field, changed)
     local bar = buttons(self, f, 1, f.height, c.split, 1)
     if inbox then bar(model.views[s.view], "view") end
     bar(c.finding and "OK" or "Find", "filter")
+    bar("+ Agent", "spawn")
     if inbox and s.view ~= model.archive_view then bar("Clear", "archive") end
     bar(s.compact and "Full" or "Compact", "compact")
     bar("Refresh", "refresh")

@@ -18,6 +18,7 @@ local modules = {
   agents_context = { enrich = empty }, agents_choices = { inspect = empty },
   agents_notifications = { notify = empty, visible = empty, is_visible = empty },
   agents_remote = { collect = function() return {} end },
+  agents_spawn = dofile("lib/agents_spawn.lua"),
 }
 local function copy(t)
   if type(t) ~= "table" then return t end
@@ -117,9 +118,13 @@ local named = post(B, "Please check the tests", "cccccc")
 assert(named.status == "delivered" and #named.agents == 1)
 who, text = woken()
 assert(who == "cccccc" and text:find("you alone in channel #refunds"))
+-- Codex can't rely on its environment, so its commands name its pane.
+assert(text:find("REX_BLOCK=cccccc rex do agents_send channel=refunds", 1, true))
 assert(actions.agents_read(A, { channel = "refunds" }):find("check the tests"))
 assert(send(B, { to = "aaaaaa", text = "direct" }).status == "delivered")
 assert(woken() == "aaaaaa")
+send(A, { to = "bbbbbb", text = "direct" })
+assert(not select(2, woken()):find("REX_BLOCK", 1, true))
 refuse("several agents match codex", "agents_send", B, { channel = "refunds", to = "codex", text = "x" })
 refuse("in #refunds", "agents_send", A, { channel = "refunds", to = "pi", text = "x" })
 refuse("without a channel", "agents_send", A, { channel = "refunds", to = "user", text = "x" })

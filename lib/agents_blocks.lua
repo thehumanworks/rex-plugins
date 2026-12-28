@@ -1,5 +1,6 @@
 -- rex-plugins: agents
 -- Both panes use the same decisions, drafts, navigation and detail renderer.
+-- The dashboard holds one of each, and gives keys to the side in use.
 local model = require("agents_model")
 local drafts = require("agents_drafts")
 local screen = require("agents_screen")
@@ -10,6 +11,10 @@ local Inbox = rex.block_type{
 local List = rex.block_type{
   name = "thehumanworks.agents.list", title = "Agents",
   description = "Tasks, status and messages across Rex servers.",
+}
+local Dashboard = rex.block_type{
+  name = "thehumanworks.agents.dashboard", title = "Agent Dashboard",
+  description = "The inbox and the agent list side by side.",
 }
 
 local function say(self, text, bad)
@@ -109,20 +114,9 @@ local function same_prompt(c)
     and p.text == c.armed.text and p.count == c.armed.count and p.kind == c.armed.kind
 end
 
-local function refresh(self, force)
+local function receive(self, visible, data)
   local c = self.cache
-  if c.refreshing then return end
-  c.refreshing = true
-  local row = c.current
-  local t = row and (row.pending or row)
-  local thread = reading(self) and t and not t.machine.host and t.thread or ""
-  local snapshot = invoke(self, "agents_snapshot", {
-    thread = thread, force = force or false, archived = c.mode == "inbox" and self.state.view == model.archive_view,
-  })
-  c.refreshing = false
-  if not snapshot then c.unavailable = true; return end
-  c.visible, c.unavailable = snapshot.visible, false
-  c.data = model.build(snapshot)
+  c.visible, c.unavailable, c.data = visible, false, data
   apply(self, true)
   if c.armed and not same_prompt(c) then
     c.armed = nil
@@ -133,10 +127,35 @@ local function refresh(self, force)
   if c.title ~= title then c.title = title; self:set_title(title) end
 end
 
-local function create(self, mode)
+-- The dashboard's two sides share one snapshot, whichever of them asks for it.
+local function refresh(self, force)
+  local panels = self.panels or { self }
+  local first = panels[1].cache
+  if first.refreshing then return end
+  first.refreshing = true
+  local thread, archived = "", false
+  for _, p in ipairs(panels) do
+    local c = p.cache
+    local t = c.current and (c.current.pending or c.current)
+    if reading(p) and t and not t.machine.host and t.thread and (thread == "" or not c.aside) then thread = t.thread end
+    if c.mode == "inbox" and p.state.view == model.archive_view then archived = true end
+  end
+  local snapshot = invoke(self, "agents_snapshot", { thread = thread, force = force or false, archived = archived })
+  first.refreshing = false
+  local data = snapshot and model.build(snapshot)
+  for _, p in ipairs(panels) do
+    if data then receive(p, snapshot.visible, data) else p.cache.unavailable = true end
+  end
+end
+
+local function setup(self, mode)
   local c = self.cache
   c.mode, c.search, c.rows, c.scroll = mode, rex.tui.field{ text = "" }, {}, 0
   self.state.view = mode == "inbox" and self.state.view or 1
+end
+
+local function create(self, mode)
+  setup(self, mode)
   refresh(self)
   self:every(1, function(b) refresh(b) end)
 end
@@ -268,6 +287,83 @@ local function choose(self, n)
   end
 end
 
+-- A form to start an agent, on the selected row's machine. The fields are the
+-- channel, the agent, the folder and the task, in the order shown.
+local function open_form(self)
+  local c, r = self.cache, self.cache.current
+  local machine = r and r.machine or c.data and c.data.here
+  if not machine then return end
+  if locked(self, { machine = machine }) then
+    return say(self, "Read only. Check the connection or server settings.", true)
+  end
+  if type(machine.apps) ~= "table" or #machine.apps == 0 then
+    return say(self, "Update the agents plugin on " .. (machine.host or "this machine") .. " first", true)
+  end
+  local a = r and r.agent or {}
+  local channel, folder = r and r.channel or (a.channels or {})[1], a.cwd
+  for _, other in ipairs(machine.agents or {}) do
+    if folder then break end
+    for _, name in ipairs(other.channels or {}) do if name == channel then folder = other.cwd end end
+  end
+  c.finding = false
+  c.form = {
+    machine = machine, apps = machine.apps, app = 1, at = channel and 4 or 1,
+    [1] = rex.tui.field{ text = channel or "" }, [3] = rex.tui.field{ text = folder or "~" },
+    [4] = c.task or rex.tui.field{ text = "" }, -- kept if the form was closed
+  }
+end
+
+local function close_form(self)
+  local c = self.cache
+  c.task, c.form = c.form[4], nil
+end
+
+local function submit_form(self)
+  local c, form = self.cache, self.cache.form
+  if form.busy then return end
+  for _, i in ipairs{ 1, 3, 4 } do
+    if not form[i].text:find("%S") then form.at = i; return end
+  end
+  form.busy, form.problem = true, nil
+  local app = form.apps[form.app]
+  local made = act(self, form, "spawn", {
+    channel = form[1].text:match("^%s*(.-)%s*$"), app = app, cwd = form[3].text:match("^%s*(.-)%s*$"), text = form[4].text,
+  })
+  form.busy = nil
+  if not made then
+    form.problem = c.notice and c.notice.text -- it may not fit on the notice line
+    return
+  end
+  if c.form == form then c.form = nil end
+  c.task = nil
+  say(self, "Started " .. made.app .. " in #" .. made.channel)
+  refresh(self, true)
+end
+
+local function form_action(self, name, arg)
+  local form = self.cache.form
+  if name == "back" then close_form(self)
+  elseif name == "start" then submit_form(self)
+  elseif name == "field" then
+    if arg == 2 then form.app = form.app % #form.apps + 1 end
+    form.at = arg
+  end
+end
+
+local function form_key(self, ev)
+  local form, k = self.cache.form, ev.key
+  if k == "esc" then close_form(self)
+  elseif k == "up" or k == "shift+tab" then form.at = (form.at - 2) % 4 + 1
+  elseif k == "down" or k == "tab" then form.at = form.at % 4 + 1
+  elseif k == "enter" then
+    if form.at == 4 then submit_form(self) else form.at = form.at + 1 end
+  elseif form.at == 2 then
+    if k == "left" then form.app = (form.app - 2) % #form.apps + 1
+    elseif k == "right" or k == "space" or k == " " then form.app = form.app % #form.apps + 1 end
+  elseif k == "ctrl+u" then form[form.at] = rex.tui.field{ text = "" }
+  else form[form.at]:key(ev) end
+end
+
 local function move(self, by)
   local c = self.cache
   local i = index_of(c.rows, self.state.selected) or 0
@@ -278,6 +374,7 @@ end
 local function action(self, name, arg)
   local c, s = self.cache, self.state
   local r = c.current
+  if c.form then return form_action(self, name, arg) end
   if name == "back" then
     if c.armed then c.armed, c.scroll = nil, 0
     elseif s.open and not c.wide and not c.finding then s.open = false
@@ -302,6 +399,7 @@ local function action(self, name, arg)
     apply(self)
     if s.view == model.archive_view then refresh(self) end
   elseif name == "refresh" then refresh(self, true)
+  elseif name == "spawn" then open_form(self)
   elseif name == "archive" and c.mode == "inbox" then clear_inbox(self)
   elseif r then
     if name == "skip" then
@@ -324,12 +422,13 @@ end
 local shortcuts = {
   ["ctrl+f"] = "filter", ["ctrl+k"] = "compact", ["ctrl+n"] = "skip", ["ctrl+d"] = "done",
   ["ctrl+g"] = "go", ["ctrl+p"] = "choose", ["ctrl+u"] = "clear", ["ctrl+r"] = "refresh",
-  ["ctrl+l"] = "archive",
-  tab = "view", esc = "back",
+  ["ctrl+l"] = "archive", ["ctrl+t"] = "spawn",
+  tab = "view", ["shift+tab"] = "view", esc = "back",
 }
 
 local function key(self, ev)
   local c, k = self.cache, ev.key
+  if c.form then return form_key(self, ev) end
   if k == "esc" then return action(self, "back") end
   if c.finding then
     if k == "enter" or k == "ctrl+f" then c.finding = false; return end
@@ -367,6 +466,10 @@ local function paste(self, ev)
   local c = self.cache
   if c.armed then return end
   local text = ev.text:gsub("%s+", " ")
+  if c.form then
+    if c.form.at ~= 2 then c.form[c.form.at]:insert(text) end
+    return
+  end
   if c.finding then c.search:insert(text); return apply(self) end
   if c.current and not locked(self, c.current) and (reading(self) or c.mode == "list") then
     local field = editor(c.current)
@@ -377,6 +480,7 @@ end
 local function mouse(self, ev)
   local c = self.cache
   if ev.kind == "wheel" then
+    if c.form then return end
     if c.armed or reading(self) and (not c.wide or ev.x and ev.x > c.split) then
       return action(self, "scroll", ev.dy)
     end
@@ -398,4 +502,87 @@ end
 
 for _, block in ipairs{ Inbox, List } do
   block.draw, block.key, block.on.mouse, block.on.paste = draw, key, mouse, paste
+end
+
+-- Each side is an ordinary pane with its own selection, filter and scroll
+-- position. Side 1 is the inbox and side 2 is the agent list.
+local function use(self, side)
+  self.state.side = side
+  for i, p in ipairs(self.cache.panels) do
+    p.cache.aside = i ~= side
+    if i ~= side then p.cache.finding = false end
+  end
+end
+
+function Dashboard:create()
+  local block, s = self, self.state
+  s.inbox, s.list = s.inbox or {}, s.list or {}
+  local inbox = { state = s.inbox, cache = { other = "Agents" },
+    set_title = function(_, title) block:set_title((title:gsub("^Inbox", "Agent Dashboard"))) end }
+  local list = { state = s.list, cache = { other = "Inbox" }, set_title = function() end }
+  self.cache.panels = { inbox, list }
+  inbox.panels, list.panels = self.cache.panels, self.cache.panels
+  setup(inbox, "inbox")
+  setup(list, "list")
+  use(self, s.side == 2 and 2 or 1)
+  refresh(inbox)
+  self:every(1, function() refresh(inbox) end)
+end
+
+-- Side by side if both fit, or one above the other. In a small pane, only the
+-- side in use, with a row to change it.
+function Dashboard:draw(f)
+  local c = self.cache
+  local side, places = self.state.side, {}
+  c.places, c.tabs = places, nil
+  local function show(i, frame, x, y)
+    places[#places + 1] = { side = i, x = x, y = y, w = frame.width, h = frame.height }
+    draw(c.panels[i], frame)
+  end
+  if f.width >= 81 then
+    local half = math.floor((f.width - 1) / 2)
+    local left, rest = f:cut_left(half)
+    local line, right = rest:cut_left(1)
+    show(1, left, 0, 0)
+    screen.divider(line)
+    show(2, right, half + 1, 0)
+  elseif f.height >= 27 then
+    local half = math.floor((f.height - 1) / 2)
+    local top, rest = f:cut_top(half)
+    local line, bottom = rest:cut_top(1)
+    show(1, top, 0, 0)
+    screen.divider(line)
+    show(2, bottom, 0, half + 1)
+  else
+    local bar, body = f:cut_top(1)
+    c.tabs = screen.tabs(bar, side, c.panels[1].cache.data)
+    show(side, body, 0, 1)
+  end
+end
+
+function Dashboard:key(ev)
+  local panel = self.cache.panels[self.state.side]
+  if panel.cache.form then return key(panel, ev) end
+  if ev.key == "tab" then return use(self, 3 - self.state.side) end
+  -- Only the inbox has views, so its key works from either side.
+  key(ev.key == "shift+tab" and self.cache.panels[1] or panel, ev)
+end
+
+function Dashboard.on.paste(self, ev) paste(self.cache.panels[self.state.side], ev) end
+
+function Dashboard.on.mouse(self, ev)
+  local c, press = self.cache, ev.kind == "press" and ev.button == "left"
+  if c.tabs and press and ev.y == 1 then
+    for i, tab in ipairs(c.tabs) do
+      if ev.x >= tab.x and ev.x < tab.x + tab.w then return use(self, i) end
+    end
+    return
+  end
+  for _, p in ipairs(c.places or {}) do
+    local x, y = (ev.x or 0) - p.x, (ev.y or 0) - p.y
+    if x >= 1 and x <= p.w and y >= 1 and y <= p.h then
+      if press then use(self, p.side) end
+      return mouse(c.panels[p.side], { kind = ev.kind, button = ev.button, dy = ev.dy, x = x, y = y })
+    end
+  end
 end
