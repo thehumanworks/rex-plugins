@@ -41,7 +41,7 @@ end
 local function update(entry, data, problem, now)
   if data and type(data.agents) == "table" and type(data.messages) == "table" then
     entry.agents, entry.messages = data.agents, data.messages
-    entry.readonly, entry.apps = data.readonly == true, data.apps
+    entry.readonly, entry.apps, entry.setup = data.readonly == true, data.apps, data.setup
     entry.problem, entry.next = nil, now + REFRESH
   else
     entry.problem, entry.next = problem or "Invalid agent snapshot", now + RETRY
@@ -76,7 +76,7 @@ function M.collect(settings, force)
     cache[host] = entry
     poll(host, entry, now, force)
     out[#out + 1] = {
-      host = host, agents = entry.agents, messages = entry.messages, apps = entry.apps,
+      host = host, agents = entry.agents, messages = entry.messages, apps = entry.apps, setup = entry.setup,
       stale = entry.problem ~= nil, problem = entry.problem, readonly = entry.readonly,
     }
   end

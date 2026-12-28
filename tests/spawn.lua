@@ -34,4 +34,17 @@ assert(run:find("^REX_BLOCK=.+ rex do$"))
 text = spawner.prompt{ channel = "refunds", text = task, neighbours = {}, rex = run }
 local command = spawner.command(o, "codex", text)
 assert(command[1] == "sh" and command[5] == text and command[6] == "codex" and #command == 6)
+
+-- Each program gets its own flags, before the prompt and after the user's own.
+local function words(app, model, effort) return table.concat(spawner.command(o, app, "PROMPT", model, effort), " ") end
+assert(words("claude", "big", "high") == "claude --model big --effort high PROMPT")
+assert(words("planner", nil, "low") == "claude --permission-mode plan --effort low PROMPT")
+assert(words("codex", "big", "high"):find('PROMPT codex --model big -c model_reasoning_effort="high"', 1, true))
+assert(table.concat(spawner.command(spawner.options({}), "pi", "PROMPT", "x/~y/big:1", "off"), " ") == "pi --model x/~y/big:1 --thinking off PROMPT")
+local other = spawner.options({ spawn = { agents = { other = { "other", "run" } } } })
+assert(table.concat(spawner.command(other, "other", "PROMPT"), " ") == "other run PROMPT")
+assert(select(2, spawner.command(other, "other", "PROMPT", "big")):find("init.lua", 1, true))
+for _, bad in ipairs{ "--yolo", "", "a b", "a\nb", "$(x)", 'a"b' } do
+  assert(not spawner.command(o, "claude", "PROMPT", bad) and not spawner.command(o, "codex", "PROMPT", nil, bad), bad)
+end
 print("spawn options and prompt passed")

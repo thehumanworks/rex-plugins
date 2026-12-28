@@ -20,6 +20,8 @@ rex do agents_send channel=refunds to=codex text='...'  # post, but wake only on
 rex do agents_read channel=refunds                 # the channel's posts, from before you joined too
 rex do agents_leave channel=refunds
 rex do agents_spawn channel=refunds app=codex text='...'  # start an agent in a channel you're in
+rex do agents_spawn channel=refunds worktree=true text='...'  # in its own Git worktree
+rex do agents_models app=codex                     # models and effort levels it can start with
 ```
 
 For long or quoted text, send JSON on stdin:
@@ -45,11 +47,16 @@ JSON
 - Start an agent when the user asks for one, or for a separate piece of work that
   is worth its cost and can go on beside yours. First see if a member can do it.
   Its task must make sense without your context. `app` is claude, codex, pi or one
-  the user has added, and your own kind if left out. `cwd` is your folder if left
+  the user has added. `cwd` is your folder if left
   out. `name=reviewer` lets others write `to=reviewer`. It opens in a background
-  tab as a member. If you share a folder, agree who edits which files. If a limit
+  tab as a member. If you share a folder, agree who edits which files, or give it
+  `worktree=true`, which starts it on a new branch from the last commit, without
+  your uncommitted changes. `worktree_name=api` names it. If a limit
   refuses it, use the agents you have or ask the user. Don't open one with `rex run`
   to get round that.
+- Leave out `app`, `model`, `effort` and `worktree` to use what the user saved as
+  their default. Give a `model` or `effort` only if the user asks for it. Read any
+  `warning` in the reply, and pass on what matters.
 - In Codex, $REX_BLOCK in your commands can be another pane's. Messages show the
   right one, as `REX_BLOCK=block:... rex do ...`. Start every rex command that way.
   Without a message, use the pane ID from the context your session started with. If

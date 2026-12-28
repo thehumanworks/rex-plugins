@@ -41,6 +41,7 @@ local WATCH_EVERY = 15
 local dir = (os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") or ".") .. "/.local/state") .. "/rex-agents"
 local file = dir .. "/messages.json"
 local archive_file = dir .. "/archive.jsonl" -- only ever added to
+local setup_file = dir .. "/spawn-default.json" -- how the user likes agents started
 local watched = {} -- block ID -> when its watcher last called
 
 local function fail(msg) error(msg, 0) end
@@ -602,6 +603,38 @@ local function folder_of(a)
   return p.foreground and p.foreground.cwd
 end
 
+-- { app, worktree, agents = { [app] = { model, effort } } }, or empty.
+local function load_setup()
+  local f = io.open(setup_file, "r")
+  if f == nil then return {} end
+  local ok, data = pcall(rex.json.decode, (f:read("*a")))
+  f:close()
+  if not ok or type(data) ~= "table" then return {} end
+  if type(data.agents) ~= "table" then data.agents = {} end
+  return data
+end
+
+-- What was asked for, or nil for the program's own default.
+local function chosen(value) return value ~= "default" and value ~= "" and value or nil end
+
+local function save_setup(args)
+  local options = spawner.options(settings)
+  local model, effort = chosen(args.model), chosen(args.effort)
+  local _, err = spawner.command(options, args.app, "", model, effort)
+  if err then fail(err) end
+  make_dir()
+  local data = load_setup()
+  data.agents = data.agents or {}
+  data.app, data.worktree = args.app, args.worktree == true
+  data.agents[args.app] = { model = model, effort = effort }
+  local f = io.open(setup_file .. ".new", "w") or fail("can't write " .. setup_file)
+  local ok = f:write(rex.json.encode(data))
+  f:close()
+  if not ok then fail("can't write " .. setup_file) end
+  assert(os.rename(setup_file .. ".new", setup_file))
+  return { ok = true, setup = data }
+end
+
 -- Agents being started right now, so two requests at once can't pass a limit.
 local starting = { total = 0 }
 
@@ -640,9 +673,19 @@ local function spawn(who, args, session_id)
     need_member(me, channel)
   end
 
-  local app = args.app or options.commands[me.app or ""] and me.app or options.names[1]
-  local _, unknown = spawner.command(options, app, "")
+  -- What the caller leaves out comes from the user's saved default.
+  local setup = load_setup()
+  local app = args.app or options.commands[setup.app or ""] and setup.app
+    or options.commands[me.app or ""] and me.app or options.names[1]
+  local saved = (setup.agents or {})[app] or {}
+  local model = chosen(args.model or saved.model)
+  -- A saved effort level may not exist for another model.
+  local effort = chosen(args.effort or not args.model and saved.effort or nil)
+  local _, unknown = spawner.command(options, app, "", model, effort)
   if unknown then fail(unknown) end
+  local tree_name = args.worktree_name and args.worktree_name ~= "" and channel_name(args.worktree_name, "a worktree") or nil
+  local wants_tree = args.worktree
+  if wants_tree == nil then wants_tree = tree_name ~= nil or setup.worktree == true end
   local label = args.name and channel_name(args.name, "an agent") or channel .. "-" .. app
   if label == USER then fail("an agent can't be named user") end
   local cwd = folder(args.cwd or me ~= THE_USER and folder_of(me) or "~")
@@ -669,20 +712,43 @@ local function spawn(who, args, session_id)
     starting.total = starting.total + 1
   end
   starting[channel] = (starting[channel] or 0) + 1
+  local function finished()
+    starting[channel] = starting[channel] - 1
+    if me ~= THE_USER then starting.total = starting.total - 1 end
+  end
+  local tree, warnings = nil, {}
+  if wants_tree then
+    local problem
+    tree, problem = spawner.worktree(cwd, tree_name, channel .. "-" .. (args.name and label or app))
+    if tree then
+      if tree.changed then
+        warnings[1] = "The worktree starts from the last commit. Uncommitted changes in " .. cwd .. " aren't in it."
+      end
+      cwd, neighbours = tree.cwd, {}
+    elseif problem == "none" then
+      warnings[1] = cwd .. " isn't in a Git repository, so no worktree was created. The agent started in the folder itself."
+    else
+      -- The user wanted it kept apart, so don't quietly share the folder.
+      finished()
+      fail("Nothing was started, because the worktree couldn't be created: " .. problem)
+    end
+  end
   local made, err = rex.call("session.new_window", {
     session_id = session_id, window_label = thread .. " " .. label, focus = false,
     layout = { block = { flavor = TERMINAL .. ".shell", label = label, options = {
       cwd = cwd,
       command = spawner.command(options, app, spawner.prompt{
         from = me ~= THE_USER and describe(me) or nil, from_id = me.id,
-        channel = channel, text = text, neighbours = neighbours, rex = spawner.rex_for(options, app),
-      }),
+        channel = channel, text = text, neighbours = neighbours, rex = spawner.rex_for(options, app), tree = tree,
+      }, model, effort),
     } } },
   })
-  starting[channel] = starting[channel] - 1
-  if me ~= THE_USER then starting.total = starting.total - 1 end
+  finished()
   local block_id = made and made.block_ids and made.block_ids[1]
-  if not block_id then fail("Rex couldn't open a pane: " .. tostring(err)) end
+  if not block_id then
+    if tree then spawner.remove_worktree(tree) end
+    fail("Rex couldn't open a pane: " .. tostring(err))
+  end
 
   messages, members, spawned = load()
   -- Its process isn't known yet. The pane runs nothing else, so the pane will do.
@@ -691,27 +757,52 @@ local function spawn(who, args, session_id)
   spawned[#spawned + 1] = { block_id = block_id, channel = channel, app = app, by = me.block_id, at = os.time() }
   messages[#messages + 1] = {
     id = id, thread = thread, channel = channel, turn = place(messages, thread), sent = os.time(),
-    text = ("Started %s in %s\n\n%s"):format(app, cwd, text),
+    text = ("Started %s%s in %s%s\n\n%s"):format(app,
+      (model or effort) and " (" .. table.concat({ model or effort, model and effort }, ", ") .. ")" or "",
+      cwd, tree and " on branch " .. tree.branch or "", text),
     from = me.block_id, from_name = name(me), from_agent = brief(me),
     to = thread, to_agent = { id = short(block_id), app = app, label = label }, wake = {},
   }
   save(messages, members, spawned)
   recent = nil
+  local problem = warnings[1]
+  if #neighbours > 0 then
+    warnings[#warnings + 1] = "Also working in this folder: " .. table.concat(neighbours, "; ")
+      .. ". Agree who edits which files."
+  end
   return {
     id = short(block_id), name = label, app = app, channel = channel, cwd = cwd, status = "starting",
-    warning = #neighbours > 0 and "Also working in this folder: " .. table.concat(neighbours, "; ")
-      .. ". Agree who edits which files." or nil,
+    model = model, effort = effort, branch = tree and tree.branch,
+    worktree_warning = problem, -- on its own, for the form
+    warning = #warnings > 0 and table.concat(warnings, " ") or nil,
   }
 end
 
 rex.action{
   name = "agents_spawn", title = "Agents: Start Agent in Channel", category = "Agents",
   description = "Start another agent in one of your channels, in a background tab, with its first task.",
-  args = { channel = "string", text = "string", app = "string?", cwd = "string?", name = "string?" },
+  args = {
+    channel = "string", text = "string", app = "string?", cwd = "string?", name = "string?",
+    model = "string?", effort = "string?", worktree = "boolean?", worktree_name = "string?",
+  },
   run = function(ctx, args)
     local made = spawn(ctx.block_id, args)
+    made.worktree_warning = nil
     made.next = "It has the task and is in the channel. Its posts arrive as new prompts. Carry on or end your turn; don't wait or poll."
     return made
+  end,
+}
+
+rex.action{
+  name = "agents_models", title = "Agents: List Models", category = "Agents",
+  description = "List the models and effort levels an agent can be started with, and the user's saved default.",
+  args = { app = "string" },
+  run = function(_, args)
+    local options = spawner.options(settings)
+    local _, unknown = spawner.command(options, args.app, "")
+    if unknown then fail(unknown) end
+    local found, setup = spawner.choices(options, args.app), load_setup()
+    return { models = found.models, efforts = found.efforts, problem = found.problem, default = (setup.agents or {})[args.app] }
   end,
 }
 
@@ -884,7 +975,7 @@ local function snapshot(force, archived)
     for _, m in ipairs(messages) do all[#all + 1] = m end
     messages = all
   end
-  return { agents = list, messages = newest(messages), apps = spawner.options(settings).names }
+  return { agents = list, messages = newest(messages), apps = spawner.options(settings).names, setup = load_setup() }
 end
 
 local function focus(a, client, same_session)
@@ -948,10 +1039,18 @@ local function operate(op, payload, pane, session_id)
     end
     return (args.channel and post_channel or post)(agents(), THE_USER, args)
   elseif op == "spawn" then
-    for _, field in ipairs{ "channel", "text", "app", "cwd" } do
-      if type(args[field]) ~= "string" then fail("Invalid dashboard request") end
+    for field, optional in pairs{ channel = false, text = false, app = false, cwd = false,
+        model = true, effort = true, worktree_name = true } do
+      if type(args[field]) ~= "string" and not (optional and args[field] == nil) then fail("Invalid dashboard request") end
     end
     return spawn(USER, args, session_id)
+  elseif op == "spawn_choices" or op == "spawn_default" then
+    if type(args.app) ~= "string" then fail("Invalid dashboard request") end
+    if op == "spawn_choices" then return spawner.choices(spawner.options(settings), args.app) end
+    for _, field in ipairs{ "model", "effort" } do
+      if args[field] ~= nil and type(args[field]) ~= "string" then fail("Invalid dashboard request") end
+    end
+    return save_setup(args)
   elseif op == "done" then
     local messages = load()
     check_latest(messages, args.thread, args.expected)

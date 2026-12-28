@@ -4,6 +4,7 @@
 local model = require("agents_model")
 local drafts = require("agents_drafts")
 local screen = require("agents_screen")
+local forms = require("agents_form")
 local Inbox = rex.block_type{
   name = "thehumanworks.agents.inbox", title = "Agent Inbox",
   description = "Requests, conversations and agent activity.",
@@ -287,8 +288,18 @@ local function choose(self, n)
   end
 end
 
--- A form to start an agent, on the selected row's machine. The fields are the
--- channel, the agent, the folder and the task, in the order shown.
+-- Ask the machine which models the form's agent has, once for each agent.
+local function load_choices(self)
+  local form = self.cache.form
+  local app = forms.app(form)
+  if form.choices[app] or form.loading == app then return end
+  form.loading = app
+  local found = act(self, form, "spawn_choices", { app = app })
+  if form.loading == app then form.loading = nil end
+  forms.receive(form, app, found or { models = {}, efforts = {}, problem = "Couldn't list its models. Type a name" })
+end
+
+-- A form to start an agent, on the selected row's machine.
 local function open_form(self)
   local c, r = self.cache, self.cache.current
   local machine = r and r.machine or c.data and c.data.here
@@ -306,62 +317,77 @@ local function open_form(self)
     for _, name in ipairs(other.channels or {}) do if name == channel then folder = other.cwd end end
   end
   c.finding = false
-  c.form = {
-    machine = machine, apps = machine.apps, app = 1, at = channel and 4 or 1,
-    [1] = rex.tui.field{ text = channel or "" }, [3] = rex.tui.field{ text = folder or "~" },
-    [4] = c.task or rex.tui.field{ text = "" }, -- kept if the form was closed
-  }
+  -- The task is kept if the form was closed without starting it.
+  c.form = forms.new{ machine = machine, channel = channel, folder = folder, task = c.task }
+  load_choices(self)
 end
 
 local function close_form(self)
   local c = self.cache
-  c.task, c.form = c.form[4], nil
+  if not c.form.done then c.task = c.form.task end
+  c.form = nil
 end
 
 local function submit_form(self)
   local c, form = self.cache, self.cache.form
+  if form.done then return close_form(self) end
   if form.busy then return end
-  for _, i in ipairs{ 1, 3, 4 } do
-    if not form[i].text:find("%S") then form.at = i; return end
-  end
-  form.busy, form.problem = true, nil
-  local app = form.apps[form.app]
-  local made = act(self, form, "spawn", {
-    channel = form[1].text:match("^%s*(.-)%s*$"), app = app, cwd = form[3].text:match("^%s*(.-)%s*$"), text = form[4].text,
-  })
+  local request, missing = forms.request(form)
+  if not request then return forms.go(form, missing) end
+  form.busy, form.problem = "Starting…", nil
+  local made = act(self, form, "spawn", request)
   form.busy = nil
   if not made then
     form.problem = c.notice and c.notice.text -- it may not fit on the notice line
     return
   end
-  if c.form == form then c.form = nil end
   c.task = nil
-  say(self, "Started " .. made.app .. " in #" .. made.channel)
+  local started = "Started " .. made.app .. " in #" .. made.channel
+  -- Leave a warning about the worktree on screen until the user has read it.
+  if made.worktree_warning then form.done = started .. "\n\n" .. made.worktree_warning
+  elseif c.form == form then c.form = nil end
+  say(self, started)
   refresh(self, true)
+end
+
+local function save_form(self)
+  local c, form = self.cache, self.cache.form
+  if form.busy or form.done then return end
+  form.busy, form.problem = "Saving…", nil
+  local result = act(self, form, "spawn_default", forms.default(form))
+  form.busy = nil
+  if not result then
+    form.problem = c.notice and c.notice.text
+    return
+  end
+  forms.saved(form, result.setup)
+  say(self, "Saved as the default for new agents")
 end
 
 local function form_action(self, name, arg)
   local form = self.cache.form
   if name == "back" then close_form(self)
   elseif name == "start" then submit_form(self)
+  elseif name == "save" then save_form(self)
+  elseif form.done then return
+  elseif name == "model" then forms.choose_model(form, arg)
   elseif name == "field" then
-    if arg == 2 then form.app = form.app % #form.apps + 1 end
-    form.at = arg
+    forms.tap(form, arg)
+    load_choices(self)
   end
 end
 
 local function form_key(self, ev)
-  local form, k = self.cache.form, ev.key
-  if k == "esc" then close_form(self)
-  elseif k == "up" or k == "shift+tab" then form.at = (form.at - 2) % 4 + 1
-  elseif k == "down" or k == "tab" then form.at = form.at % 4 + 1
-  elseif k == "enter" then
-    if form.at == 4 then submit_form(self) else form.at = form.at + 1 end
-  elseif form.at == 2 then
-    if k == "left" then form.app = (form.app - 2) % #form.apps + 1
-    elseif k == "right" or k == "space" or k == " " then form.app = form.app % #form.apps + 1 end
-  elseif k == "ctrl+u" then form[form.at] = rex.tui.field{ text = "" }
-  else form[form.at]:key(ev) end
+  local form = self.cache.form
+  if form.done then
+    if ev.key == "enter" or ev.key == "esc" then close_form(self) end
+    return
+  end
+  local asked = forms.key(form, ev)
+  if asked == "close" then close_form(self)
+  elseif asked == "start" then submit_form(self)
+  elseif asked == "save" then save_form(self)
+  else load_choices(self) end
 end
 
 local function move(self, by)
@@ -467,7 +493,7 @@ local function paste(self, ev)
   if c.armed then return end
   local text = ev.text:gsub("%s+", " ")
   if c.form then
-    if c.form.at ~= 2 then c.form[c.form.at]:insert(text) end
+    if not c.form.done then forms.paste(c.form, text) end
     return
   end
   if c.finding then c.search:insert(text); return apply(self) end

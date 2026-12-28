@@ -117,15 +117,48 @@ or type to post to every member.
 A message never starts an agent. You and your agents do that separately:
 
 - **You:** press Ctrl+T or tap **+ Agent** in the dashboard, Inbox or agent list.
-  Give a channel, new or existing, then the agent, folder and first task.
+  Give a channel, new or existing, then the agent, model, effort, folder and first
+  task. It can work in a [new worktree](#worktrees).
 - **An agent:** tell it to, such as "start a Codex in refunds to review the API". It
   can also decide to. It has to be in the channel. It uses its own folder unless it
-  gives another with `cwd`, and can give the new agent a `name`.
+  gives another with `cwd`, and can give the new agent a `name`. It can also give a
+  `model`, `effort`, `worktree=true` and `worktree_name`.
 
 The new agent opens in a background tab. It is already in the channel, and is told
 to read the earlier posts first. The channel's history shows who started it and why,
 without waking the other members. It keeps its usual permission prompts and may ask
 you to trust the folder. To stop it, close its tab.
+
+#### Model, effort and your default
+
+In the form, ← and → change a choice. On the Model row, type to search. The lists
+come from the programs themselves: Claude Code's help, Codex's saved model list and
+`pi --list-models`. You can also type a model that isn't listed. **default** leaves
+the choice to the program.
+
+Press Ctrl+S or tap **Save as default** to keep the agent, model, effort and
+worktree choice. The form then opens with them. The model and effort are saved for
+each agent separately. Agents that start others get the same defaults for anything
+they leave out. They are kept in `~/.local/state/rex-agents/spawn-default.json`.
+Delete that file to go back to no defaults.
+
+#### Worktrees
+
+With **Worktree** on, the agent gets its own Git worktree, so it can't overwrite what
+others are editing. It is on a new branch, `agents/NAME`, in `REPOSITORY.worktrees/NAME`
+beside the repository. The name is optional. To always do this, turn it on and save it
+as the default.
+
+- It starts from the commit that is checked out in the folder. You get a warning if
+  there are uncommitted changes, because they aren't in it.
+- If the folder isn't in a Git repository, the agent starts in the folder itself, with
+  a warning.
+- If Git can't create it for another reason, such as a name that is in use or a
+  repository with no commits, nothing is started.
+- The plugin never merges or removes one. When you're done with it, run
+  `git worktree remove PATH` and `git branch -d agents/NAME`.
+
+#### Limits and your own agents
 
 By default, agents can bring a channel to 4 members and have 8 agents that they
 started open at once. You have no limit. Change this **after** the installer’s
@@ -147,6 +180,7 @@ require("agents").setup{
 
 Each entry is a program and its arguments. The task is added as the last one.
 Agents can only choose a name from this list, not run a command of their own.
+Model and effort can be chosen for commands that run `claude`, `codex` or `pi`.
 
 Codex runs commands in a background process that all its sessions share, which can
 have another pane's `REX_BLOCK`. So messages to Codex name its pane in each command.

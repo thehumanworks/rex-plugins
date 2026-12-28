@@ -1,5 +1,6 @@
 -- rex-plugins: agents
 local model = require("agents_model")
+local forms = require("agents_form")
 local join = model.join
 local M = {}
 local style = rex.tui.style
@@ -200,30 +201,77 @@ function M.divider(f)
   for y = 1, f.height do f:print(1, y, dim, line) end
 end
 
+-- The value of a row with a choice, and a note about it.
+local function choice(o, row)
+  if row == "agent" then return forms.app(o) end
+  if row == "worktree" then return o.worktree and "yes" or "no", o.worktree and "a new branch and folder" or "works in the folder itself" end
+  if row == "effort" then return o.effort end
+  local found = o.choices[forms.app(o)]
+  local note = not found and "loading…" or found.problem
+  if o.at == "model" then
+    if o.query.text ~= "" then note = "search: " .. o.query.text
+    elseif not note then note = "type to search " .. #found.models end
+  end
+  return o.model, note
+end
+
 local function form(self, f, y)
-  local c = self.cache
-  local o, w = c.form, f.width - 9
-  f:print(1, y, bold, cut(join(o.machine.host, "Start an agent in a channel"), f.width))
-  for i, label in ipairs{ "Channel", "Agent", "Folder", "Task" } do
-    local on, row = i == o.at and not c.aside, y + i
-    f:print(1, row, i == o.at and blue or dim, label)
-    if i == 2 then f:print(10, row, on and active or normal, cut("‹ " .. o.apps[o.app] .. " ›", w))
-    else
-      local _, line = f:row(row):cut_left(9)
-      if on then line:field(o[i])
-      elseif o[i].text ~= "" then line:print(1, 1, normal, cut(o[i].text, w))
-      else line:print(1, 1, dim, cut(i == 1 and "a new or existing name" or i == 4 and "what it should do first" or "", w)) end
+  local c, bottom = self.cache, f.height - 1
+  local o, w = c.form, f.width - 10
+  local bar = buttons(self, f, 1, f.height, f.width, 1)
+  if o.done then
+    for i, line in ipairs(rex.text.wrap(o.done, f.width)) do
+      if y + i - 1 <= bottom then f:print(1, y + i - 1, i == 1 and good or normal, line) end
     end
-    hit(self, 1, row, f.width, 1, "field", i)
+    return bar("OK", "start")
+  end
+  local rows, at = forms.rows(o), 1
+  for i, row in ipairs(rows) do if row == o.at then at = i end end
+  if bottom - y + 1 > #rows then
+    f:print(1, y, bold, cut(join(o.machine.host, "Start an agent in a channel"), f.width))
+    y = y + 1
+  end
+  -- A short pane scrolls to keep the row in use in view.
+  local fit = math.min(#rows, bottom - y + 1)
+  local first = math.max(1, math.min(at - math.floor(fit / 2), #rows - fit + 1))
+  for i = first, first + fit - 1 do
+    local row = rows[i]
+    local on = row == o.at and not c.aside
+    f:print(1, y, row == o.at and blue or dim, forms.labels[row])
+    if forms.pick[row] then
+      local value, note = choice(o, row)
+      value = cut("‹ " .. value .. " ›", w)
+      f:print(11, y, on and active or normal, value)
+      local x = 11 + rex.text.width(value) + 2
+      if note and x + 8 < f.width then f:print(x, y, dim, cut(note, f.width - x)) end
+    else
+      local _, line = f:row(y):cut_left(10)
+      if on then line:field(o[row])
+      elseif o[row].text ~= "" then line:print(1, 1, normal, cut(o[row].text, w))
+      else line:print(1, 1, dim, cut(forms.hints[row] or "", w)) end
+    end
+    hit(self, 1, y, f.width, 1, "field", row)
+    y = y + 1
   end
   if o.problem then
     for i, line in ipairs(rex.text.wrap(o.problem, f.width)) do
-      if y + 4 + i < f.height then f:print(1, y + 4 + i, bad, line) end
+      if y + i - 1 <= bottom then f:print(1, y + i - 1, bad, line) end
+    end
+  elseif o.at == "model" and bottom - y >= 1 then
+    local models, i = forms.models(o), 1
+    for n, id in ipairs(models) do if id == o.model then i = n end end
+    local room = bottom - y + 1
+    local from = math.max(1, math.min(i - math.floor(room / 2), #models - room + 1))
+    for n = from, math.min(#models, from + room - 1) do
+      if n == i then f:print(11, y, bold, "▌") end
+      f:print(13, y, n == i and bold or dim, cut(models[n], w - 2))
+      hit(self, 11, y, w, 1, "model", models[n])
+      y = y + 1
     end
   end
-  local bar = buttons(self, f, 1, f.height, f.width, 1)
-  bar(o.busy and "Starting…" or "Start", "start")
+  bar(o.busy or "Start", "start")
   bar("Cancel", "back")
+  bar("Save as default", "save")
 end
 
 -- Returns where each tab is, in order.
@@ -267,7 +315,8 @@ function M.draw(self, f, field, changed)
     local _, line = f:row(y):cut_left(5)
     if c.finding then line:field(c.search) else line:print(1, 1, dim, cut(c.search.text, line.width)) end
   else
-    local hint = c.aside and "Tab or click to use this side" or c.form and "Tab next field · Enter start · Esc cancel"
+    local hint = c.aside and "Tab or click to use this side" or c.form and (c.form.done and "Enter close"
+      or forms.pick[c.form.at] and "←→ choose · Tab next · Ctrl+S save as default" or "Tab next · Ctrl+S save as default · Esc cancel")
       or c.other and "Tab " .. c.other or ""
     for _, entry in ipairs((c.aside or c.form) and {} or { inbox and "Ctrl+F find · Ctrl+L clear" or "Ctrl+F find", "Ctrl+T start agent", "Ctrl+K compact", "Ctrl+N next", "Ctrl+G go", "Ctrl+P choose" }) do
       local longer = hint == "" and entry or join(hint, entry)

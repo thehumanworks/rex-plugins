@@ -4,7 +4,7 @@ package.path = "lib/?.lua;" .. package.path
 local classes, actions, agents, messages = {}, {}, {}, {}
 local snapshot = { visible = true, machines = { { agents = agents, messages = messages } } }
 local offline, fail_send
-local snapshots = 0
+local snapshots, saves = 0, {}
 local function field(o)
   function o:insert(s) self.text = self.text .. s end
   function o:key(ev) if #ev.key == 1 then self:insert(ev.key) end end
@@ -33,10 +33,16 @@ rex = {
     assert(name == "agents_user")
     local p = args.payload
     if fail_send and args.op == "send" then return nil, "Not saved" end
+    if args.op == "spawn_choices" then
+      return { models = { { id = p.app .. "-big" }, { id = p.app .. "-small" } }, efforts = { "low", "high" } }
+    elseif args.op == "spawn_default" then
+      saves[#saves + 1] = p
+      return { ok = true, setup = { app = p.app, agents = {} } }
+    end
     actions[#actions + 1] = args
     if args.op == "spawn" then
       if p.cwd == "/missing" then return nil, "there is no folder /missing" end
-      return { app = p.app, channel = p.channel }
+      return { app = p.app, channel = p.channel, worktree_warning = p.text == "dirty" and "Uncommitted changes aren't in it." or nil }
     end
     if args.op == "archive" then
       local chosen = {}
@@ -381,15 +387,16 @@ form:press("esc")
 assert(not form.text:find("Start an agent", 1, true))
 assert(form:press("ctrl+t") == "Review the API")
 form:press("up")
-assert(form:press("ctrl+u") == "" and form:paste("/missing") == "/missing")
 form:press("up")
+assert(form:press("ctrl+u") == "" and form:paste("/missing") == "/missing")
+for _ = 1, 3 do form:press("up") end
 form:press("right")
-form:press("tab")
-form:press("tab")
+for _ = 1, 5 do form:press("tab") end
 assert(form.state.side == 1, "Tab stays in the form")
 local starts = #actions
 form:press("enter")
 assert(#actions == starts + 1 and form.text:find("there is no folder /missing", 1, true))
+form:press("up")
 form:press("up")
 form:press("ctrl+u")
 form:paste("/work")
@@ -397,10 +404,22 @@ form:tap2("start")
 local request = actions[#actions]
 assert(request.op == "spawn" and request.payload.app == "codex" and request.payload.channel == "refunds")
 assert(request.payload.cwd == "/work" and request.payload.text == "Review the API")
+assert(request.payload.model == "default" and request.payload.worktree == false and not request.payload.worktree_name)
 assert(form.text:find("Started codex in #refunds", 1, true))
 assert(form:press("ctrl+t") == "", "the next task starts empty")
 form:press("enter")
 assert(#actions == starts + 2, "started an agent with no task")
+-- A worktree warning stays until it is read, and the default is saved.
+form:paste("dirty")
+form:tap2("save")
+assert(saves[#saves].app == "claude" and saves[#saves].worktree == false)
+form:press("enter")
+assert(form.text:find("Uncommitted changes", 1, true) and form.text:find("OK", 1, true))
+form:tick()
+form:press("x")
+assert(form.text:find("Uncommitted changes", 1, true) and #actions == starts + 3)
+form:press("enter")
+assert(not form.text:find("Uncommitted changes", 1, true) and #actions == starts + 3)
 -- With nothing selected, start with the channel's name.
 snapshot.machines[1] = { agents = {}, messages = {}, apps = { "codex" } }
 local first = instance("list", 40)
