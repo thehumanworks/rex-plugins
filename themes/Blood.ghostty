@@ -6,22 +6,22 @@ cursor-text = #090909
 selection-background = #BF1F32
 selection-foreground = #FAF6EF
 
-# Blue and cyan slots use scarlet and coral. Green and amber retain their meanings.
+# Blue and cyan slots use muted rose and coral. Green and amber retain their meanings.
 palette = 0=#1C1415
 palette = 1=#FF3B42
 palette = 2=#ABC377
 palette = 3=#E5AD62
-palette = 4=#EE555D
+palette = 4=#C69A97
 palette = 5=#D46991
 palette = 6=#E88176
-palette = 7=#D6999E
+palette = 7=#B8B3AC
 
 # Bright ANSI
-palette = 8=#AF7C86
+palette = 8=#A28D88
 palette = 9=#FF7064
 palette = 10=#C0D88D
 palette = 11=#FFD59A
-palette = 12=#FF9595
+palette = 12=#F3BBB1
 palette = 13=#FFAAC2
 palette = 14=#FFB399
 palette = 15=#FFFCF7
